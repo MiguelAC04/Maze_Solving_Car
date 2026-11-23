@@ -18,6 +18,9 @@ except ImportError:
     )
     from car_client import CarBluetoothClient, find_outgoing_bluetooth_ports
 
+# Manual driving keys -> firmware bytes ('A'/'D' spin continuously; 'L'/'R' are 90-degree RPC turns)
+MANUAL_KEYS = {'w': 'F', 's': 'B', 'a': 'A', 'd': 'D', 'q': 'G', 'e': 'I'}
+
 CELL_SIZE = 95
 MARGIN = 40
 GRID_DIM = 4
@@ -52,7 +55,9 @@ class MazeApp(tk.Tk):
         self.is_paused = False
         self.step_delay_var = tk.DoubleVar(value=0.8)
         self._manual_held_key = None
-        self._manual_loop_active = False
+        self._manual_lock = threading.Lock()
+        self._manual_sender_running = False
+        self._cfg = {'sim': False, 'auto_correct': True, 'delay': 0.8}  # snapshot read by worker threads
         self._worker = None          # thread running the plan or a single step
         self._last_telemetry = None  # (dL, dC, dR, timestamp) of the latest telemetry line
 
@@ -189,7 +194,9 @@ class MazeApp(tk.Tk):
         self.btn_pause = ttk.Button(run_row, text="⏸ Pause", command=self.toggle_pause)
         self.btn_pause.pack(side=tk.LEFT, padx=(0, 4))
         self.btn_step = ttk.Button(run_row, text="⏭ Step 1", command=self.step_action)
-        self.btn_step.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_step.pack(side=tk.LEFT, padx=(0, 4))
+        self.btn_reset = ttk.Button(run_row, text="↩ Reset Car to Start", command=self.reset_car)
+        self.btn_reset.pack(side=tk.LEFT, padx=(0, 8))
 
         # Heading trim and step delay controls
         nudge_row = ttk.Frame(exec_group)
@@ -223,9 +230,9 @@ class MazeApp(tk.Tk):
         ttk.Button(grid_btn_frame, text="W (Forward)", width=12, command=lambda: self._send_manual('F')).grid(row=0, column=1, padx=2, pady=2)
         ttk.Button(grid_btn_frame, text="E (Curve R)", width=10, command=lambda: self._send_manual('I')).grid(row=0, column=2, padx=2, pady=2)
 
-        ttk.Button(grid_btn_frame, text="A (Spin L)", width=10, command=lambda: self._send_manual('L')).grid(row=1, column=0, padx=2, pady=2)
+        ttk.Button(grid_btn_frame, text="A (Spin L)", width=10, command=lambda: self._send_manual('A')).grid(row=1, column=0, padx=2, pady=2)
         ttk.Button(grid_btn_frame, text="SPACE (STOP)", width=12, command=self.emergency_stop).grid(row=1, column=1, padx=2, pady=2)
-        ttk.Button(grid_btn_frame, text="D (Spin R)", width=10, command=lambda: self._send_manual('R')).grid(row=1, column=2, padx=2, pady=2)
+        ttk.Button(grid_btn_frame, text="D (Spin R)", width=10, command=lambda: self._send_manual('D')).grid(row=1, column=2, padx=2, pady=2)
 
         ttk.Button(grid_btn_frame, text="S (Reverse)", width=12, command=lambda: self._send_manual('B')).grid(row=2, column=1, padx=2, pady=2)
 
@@ -255,6 +262,10 @@ class MazeApp(tk.Tk):
     # ---------------- TAB SWITCH ----------------
     def _on_tab_changed(self, event=None):
         selected_tab = self.notebook.tab(self.notebook.select(), "text")
+        if "Manual" in selected_tab and self._busy():
+            self.notebook.select(0)
+            self.log("[!] Stop the running plan before switching to manual driving.")
+            return
         if "Manual" in selected_tab:
             # Tell car to switch to MANUAL mode
             if self.client.is_connected():
@@ -375,6 +386,9 @@ class MazeApp(tk.Tk):
 
     # ---------------- INTERACTION ----------------
     def _on_canvas_click(self, event):
+        if self._busy():
+            self.log("[!] Maze editing is locked while a plan is running.")
+            return
         mx, my = event.x, event.y
         mode = self.click_mode.get()
 
@@ -423,6 +437,8 @@ class MazeApp(tk.Tk):
             self.draw_grid()
 
     def _on_heading_changed(self, event=None):
+        if self._busy():
+            return
         h_str = self.heading_var.get()
         if h_str in HEADING_NAMES:
             self.car_heading = HEADING_NAMES.index(h_str)
@@ -430,6 +446,9 @@ class MazeApp(tk.Tk):
             self.draw_grid()
 
     def _clear_walls(self):
+        if self._busy():
+            self.log("[!] Maze editing is locked while a plan is running.")
+            return
         self.maze = MazeGrid(GRID_DIM, GRID_DIM)
         self.calculate_path()
         self.draw_grid()
@@ -437,39 +456,40 @@ class MazeApp(tk.Tk):
 
     # ---------------- MANUAL KEYBOARD DRIVING ----------------
     def _on_key_press(self, event):
+        if not event.char or self._typing_in_field():
+            return
         k = event.char.lower()
-        key_map = {
-            'w': 'F',
-            's': 'B',
-            'a': 'L',
-            'd': 'R',
-            'q': 'G',
-            'e': 'I'
-        }
-        if k in key_map:
-            cmd = key_map[k]
-            self._manual_held_key = cmd
-            if not self._manual_loop_active:
-                self._manual_loop_active = True
-                threading.Thread(target=self._manual_held_sender, daemon=True).start()
-        elif k in '123456789':
-            self._send_manual(k)
-        elif k in ('[', '<'):
-            self.trigger_nudge('<')
+        if k in ('[', '<'):
+            self.trigger_nudge('<')       # heading trim also works while a plan is paused
         elif k in (']', '>'):
             self.trigger_nudge('>')
+        elif not self._manual_tab_active() or self._busy():
+            return                        # driving and speed keys only act on the Manual tab
+        elif k in MANUAL_KEYS:
+            with self._manual_lock:
+                self._manual_held_key = MANUAL_KEYS[k]
+                if not self._manual_sender_running:
+                    self._manual_sender_running = True
+                    threading.Thread(target=self._manual_held_sender, daemon=True).start()
+        elif k in '123456789':
+            self._send_manual(k)
 
     def _on_key_release(self, event):
-        k = event.char.lower()
-        if k in ('w', 's', 'a', 'd', 'q', 'e'):
-            self._manual_held_key = None
-            self._manual_loop_active = False
-            self._send_manual(' ')
+        k = (event.char or "").lower()
+        if k in MANUAL_KEYS:
+            with self._manual_lock:
+                if self._manual_held_key == MANUAL_KEYS[k]:   # releasing another key must not stop this one
+                    self._manual_held_key = None
 
     def _manual_held_sender(self):
-        """Continuously resends the held manual driving key to satisfy the 400ms watchdog."""
-        while self._manual_loop_active and self._manual_held_key:
-            self.client.send_manual_cmd(self._manual_held_key)
+        """Resends the held manual key to satisfy the firmware's 400 ms watchdog, then stops the car."""
+        while True:
+            with self._manual_lock:
+                key = self._manual_held_key
+                if key is None:
+                    self._manual_sender_running = False
+                    break
+            self.client.send_manual_cmd(key)
             time.sleep(0.08)
         self.client.send_manual_cmd(' ')
 
@@ -491,7 +511,11 @@ class MazeApp(tk.Tk):
         return solve_astar(self.maze, start, goal), "A* (Manhattan Distance)"
 
     def calculate_path(self):
-        path, name = self._solve(self.start_pos, self.goal_pos)
+        """Plans from the car's believed pose (position and heading), not from the original start."""
+        if self._busy():
+            self.log("[!] Cannot replan while a plan is running.")
+            return
+        path, name = self._solve(self.car_pos, self.goal_pos)
 
         self.planned_path = path or []
         if path:
@@ -509,23 +533,62 @@ class MazeApp(tk.Tk):
             self.planned_actions = []
             self.planned_poses = []
             self.lbl_path_info.config(text=f"{name}: NO PATH FOUND (Blocked by walls)", foreground="#dc2626")
-            self.log(f"[Planner] {name}: No path found from {self.start_pos} to {self.goal_pos}!")
+            self.log(f"[Planner] {name}: No path found from {self.car_pos} to {self.goal_pos}!")
 
         self.draw_grid()
 
     # ---------------- AUTONOMOUS EXECUTION & LOCALIZATION ----------------
+    def _snapshot_cfg(self):
+        """Copies the Tk-variable settings into plain values. Worker threads read this instead of
+        touching Tk variables, which are not thread-safe."""
+        self._cfg = {
+            'sim': self.sim_mode.get(),
+            'auto_correct': self.auto_correct_var.get(),
+            'delay': self.step_delay_var.get(),
+        }
+
+    def _busy(self):
+        return self.is_running or self._worker_alive()
+
+    def _manual_tab_active(self):
+        return self.notebook.index(self.notebook.select()) == 1
+
+    def _typing_in_field(self):
+        try:
+            w = self.focus_get()
+        except KeyError:   # Tk raises this for transient popdown widgets
+            return False
+        if isinstance(w, ttk.Combobox):
+            return str(w.cget("state")) != "readonly"   # read-only combos accept no typing
+        return isinstance(w, (tk.Entry, ttk.Entry, ttk.Spinbox, tk.Text))
+
+    def reset_car(self):
+        """Puts the believed pose back at the start cell with the selected heading and replans."""
+        if self._busy():
+            self.log("[!] Cannot reset while a plan is running. Press stop first.")
+            return
+        self.car_pos = self.start_pos
+        h_str = self.heading_var.get()
+        self.car_heading = HEADING_NAMES.index(h_str) if h_str in HEADING_NAMES else NORTH
+        self.calculate_path()
+        self.log(f"[RESET] Car pose reset to {self.car_pos} facing {HEADING_NAMES[self.car_heading]}. "
+                 f"Place the car there before running.")
+
     def _worker_alive(self):
         return self._worker is not None and self._worker.is_alive()
 
     def run_plan(self):
         if self.is_running or self._worker_alive():
             return
-        if not self.planned_actions:
+        if not self.planned_actions or self.current_action_idx >= len(self.planned_actions):
             self.calculate_path()
             if not self.planned_actions:
-                messagebox.showwarning("No Path", "No valid path to execute!")
+                messagebox.showwarning("Nothing to execute",
+                                       "No path from the car's current cell, or it is already at the goal.\n"
+                                       "Use 'Reset Car to Start' to run the plan again.")
                 return
 
+        self._snapshot_cfg()
         self.is_running = True
         self.btn_run.config(state=tk.DISABLED)
         self._worker = threading.Thread(target=self._run_worker, daemon=True)
@@ -551,7 +614,7 @@ class MazeApp(tk.Tk):
 
             # Inter-step cooldown & pause window (allows human inspection & 5 degree micro-nudges)
             if self.is_running and self.current_action_idx < len(self.planned_actions):
-                cooldown = max(0.35, self.step_delay_var.get())
+                cooldown = max(0.35, self._cfg['delay'])
                 elapsed = 0.0
                 while self.is_running and elapsed < cooldown:
                     while self.is_running and self.is_paused:
@@ -569,7 +632,7 @@ class MazeApp(tk.Tk):
 
     def _execute_action(self, action, sim_delay, post_turn_settle):
         """Runs one atomic action (real or simulated). Returns (ok, dL, dC, dR)."""
-        if self.sim_mode.get():
+        if self._cfg['sim']:
             time.sleep(sim_delay)
             return True, 12, 100, 12
         ok, dL, dC, dR = self.client.send_action_and_wait(action, timeout_sec=15.0)
@@ -593,7 +656,7 @@ class MazeApp(tk.Tk):
         self.current_action_idx = next_idx
 
         # Only a cell move can change the cell, so turns and nudges are never used to localize.
-        if action != 'N' or not self.auto_correct_var.get() or self.sim_mode.get():
+        if action != 'N' or not self._cfg['auto_correct'] or self._cfg['sim']:
             return
         self._verify_position(self._cells_travelled(next_idx), dL, dC, dR)
 
@@ -665,6 +728,7 @@ class MazeApp(tk.Tk):
             if not self.planned_actions:
                 return
 
+        self._snapshot_cfg()
         idx = self.current_action_idx
         action = self.planned_actions[idx]
         self.log(f"[STEP] Single action: '{action}'")
@@ -709,8 +773,8 @@ class MazeApp(tk.Tk):
             self.btn_pause.config(text="⏸ Pause")
         if not self._worker_alive():
             self.btn_run.config(state=tk.NORMAL)   # otherwise the worker re-enables it when it exits
-        self._manual_loop_active = False
-        self._manual_held_key = None
+        with self._manual_lock:
+            self._manual_held_key = None
         self.client.emergency_stop()
         self.log("[🛑] EMERGENCY STOP ENGAGED.")
 
@@ -731,6 +795,9 @@ class MazeApp(tk.Tk):
             self.log(f"Saved preset to: {os.path.basename(fpath)}")
 
     def _load_preset(self):
+        if self._busy():
+            self.log("[!] Loading presets is locked while a plan is running.")
+            return
         fpath = filedialog.askopenfilename(filetypes=[("JSON files", "*.json")],
                                            title="Load Maze Preset")
         if fpath and os.path.exists(fpath):
