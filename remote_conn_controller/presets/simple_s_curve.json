@@ -1,0 +1,20 @@
+{
+  "maze": {
+    "width": 4,
+    "height": 4,
+    "h_walls": [
+      [false, true, false],
+      [false, true, false],
+      [false, false, true],
+      [false, false, true]
+    ],
+    "v_walls": [
+      [false, false, true, false],
+      [true, false, false, false],
+      [false, true, false, false]
+    ]
+  },
+  "start": [0, 0],
+  "goal": [3, 3],
+  "heading": "NORTH"
+}

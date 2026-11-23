@@ -117,7 +117,7 @@ def main():
 
     print("\n" + "=" * 80)
     print("SCRIPT v5 (Auto-Port) | P: autonomous | M: manual | W/A/S/D: drive")
-    print("Q/E: curve left/right | Space: stop   | 1-9: speed | Esc or X: quit")
+    print("Q/E: curve left/right | [ / ]: 5 deg trim | Space: stop | 1-9: speed | Esc/X: quit")
     print("=" * 80 + "\n")
 
     cmd, deadline = None, None
@@ -173,6 +173,16 @@ def main():
                 elif k == 't':
                     try:
                         ser.write(b'T')
+                    except Exception:
+                        pass
+                elif k in ('[', '<'):
+                    try:
+                        ser.write(b'<')
+                    except Exception:
+                        pass
+                elif k in (']', '>'):
+                    try:
+                        ser.write(b'>')
                     except Exception:
                         pass
                 elif k in '123456789':
