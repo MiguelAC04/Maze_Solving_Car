@@ -7,7 +7,7 @@ import time
 import serial
 import serial.tools.list_ports as lp
 
-KEYS = {'w': 'F', 's': 'B', 'a': 'L', 'd': 'R', 'q': 'G', 'e': 'I'}
+KEYS = {'w': 'F', 's': 'B', 'a': 'A', 'd': 'D', 'q': 'G', 'e': 'I'}
 HOLD_FIRST = 0.3        # seconds of motion after a new key press
 HOLD_REPEAT = 0.15      # extension for each key-repeat event while the key is held
 

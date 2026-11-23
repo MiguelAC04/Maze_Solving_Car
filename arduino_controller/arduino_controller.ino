@@ -25,6 +25,7 @@ const unsigned long NUDGE_MS       = 30;   // ~5 deg micro-turn nudge pulse dura
 const unsigned long SENSE_MS       = 80;   // Continuous sensor sampling interval
 const unsigned long TELEM_MS       = 200;  // Stable telemetry stream interval (avoids serial saturation)
 const unsigned long MANUAL_TIMEOUT_MS = 400; // Dead-man watchdog for manual driving
+const unsigned long PING_GAP_MS    = 8;    // Gap between repeated pings of the same sensor (echo decay)
 
 // --- Maze Geometry & Distances (40x40 cm cells, 23x16 cm chassis) ---
 const int MAX_CM          = 100;   // Range clip
@@ -59,6 +60,13 @@ int pulseBiasL = 0, pulseBiasR = 0;
 
 int dL = MAX_CM, dC = MAX_CM, dR = MAX_CM;
 int speed = 100;                     // Manual mode speed (0-255, default 100 = minimum level 1)
+
+// Elapsed time since `t`. Returns 0 instead of wrapping around when `t` was captured
+// after `now` (e.g. a timestamp taken by millis() inside a command handler).
+unsigned long since(unsigned long now, unsigned long t)
+{
+  return ((long)(now - t) < 0) ? 0UL : (now - t);
+}
 
 // ---------------- MOTORS & BRAKING ----------------
 void motor(int pwmPin, int plainPin, int dir, int pwr)
@@ -105,7 +113,7 @@ void spin(int dir, int pwr)
 }
 
 // ---------------- SENSORS ----------------
-int readCm(int trig, int echo)
+int pingCm(int trig, int echo)
 {
   digitalWrite(trig, LOW);  delayMicroseconds(2);
   digitalWrite(trig, HIGH); delayMicroseconds(10);
@@ -117,12 +125,30 @@ int readCm(int trig, int echo)
   return min(cm, MAX_CM);
 }
 
-void readSensors()
+// One ping, or the median of three pings (rejects a single bad echo).
+int readCm(int trig, int echo, bool filtered)
 {
-  dR = readCm(TRIG_R, ECHO_R);  delay(15);           // sequential reads avoid echo crosstalk
-  dC = readCm(TRIG_C, ECHO_C);  delay(15);
-  dL = readCm(TRIG_L, ECHO_L);
+  if (!filtered) return pingCm(trig, echo);
+
+  int a = pingCm(trig, echo);  delay(PING_GAP_MS);
+  int b = pingCm(trig, echo);  delay(PING_GAP_MS);
+  int c = pingCm(trig, echo);
+  int t;
+  if (a > b) { t = a; a = b; b = t; }
+  if (b > c) { t = b; b = c; c = t; }
+  if (a > b) { t = a; a = b; b = t; }
+  return b;
 }
+
+void sampleSensors(bool filtered)
+{
+  dR = readCm(TRIG_R, ECHO_R, filtered);  delay(15);   // sequential reads avoid echo crosstalk
+  dC = readCm(TRIG_C, ECHO_C, filtered);  delay(15);
+  dL = readCm(TRIG_L, ECHO_L, filtered);
+}
+
+void readSensors()          { sampleSensors(false); }  // fast: continuous sensing and telemetry
+void readSensorsFiltered()  { sampleSensors(true);  }  // median of 3: ACKs and end-of-pulse stop decisions
 
 void sendTelemetry()
 {
@@ -134,7 +160,7 @@ void sendTelemetry()
 
 void sendAck(const char* action)
 {
-  readSensors();
+  readSensorsFiltered();
   char buf[50];
   snprintf(buf, sizeof(buf), "ACK:DONE %s L:%d C:%d R:%d", action, dL, dC, dR);
   bt.println(buf);
@@ -158,7 +184,7 @@ void startPulse(int biasL, int biasR, int kickPwr, int crawlPwr)
 
 bool updatePulse(unsigned long now)
 {
-  unsigned long elapsed = now - pulseStart;
+  unsigned long elapsed = since(now, pulseStart);
 
   switch (pulsePhase)
   {
@@ -180,7 +206,7 @@ bool updatePulse(unsigned long now)
     case PHASE_SETTLE:
       brake();
       if (elapsed >= KICK_MS + PULSE_ROLL_MS + BRAKE_MS + SETTLE_MS) {
-        readSensors();
+        readSensorsFiltered();
         sendTelemetry();              // Stream live sensor update after each pulse
         pulsePhase = PHASE_DONE;
         return true;
@@ -302,6 +328,7 @@ void handleCommands()
       spin(1, TURN_PWM);
       delay(TURN_90_MS);
       brake();
+      delay(SETTLE_MS);
       sendAck("T");
     }
     else if (c == '<' || c == '[') {
@@ -324,7 +351,8 @@ void handleCommands()
       Serial.print("SPEED: "); Serial.println(speed);
     }
     // Manual movement commands: auto-switch to MANUAL mode on receipt!
-    else if (c == 'F' || c == 'B' || c == 'L' || c == 'R' || c == 'G' || c == 'I' || c == 'H' || c == 'J')
+    // 'A'/'D' = continuous spin left/right. 'L'/'R' are reserved for the 90-degree RPC turns above.
+    else if (c == 'F' || c == 'B' || c == 'A' || c == 'D' || c == 'G' || c == 'I' || c == 'H' || c == 'J')
     {
       mode = MANUAL;
       advancingCell = false;
@@ -333,8 +361,8 @@ void handleCommands()
       {
         case 'F': drive( 1,  1); break;
         case 'B': drive(-1, -1); break;
-        case 'L': drive( 1, -1); break;
-        case 'R': drive(-1,  1); break;
+        case 'A': drive( 1, -1); break;   // spin left
+        case 'D': drive(-1,  1); break;   // spin right
         case 'G': drive( 1,  0); break;
         case 'I': drive( 0,  1); break;
         case 'H': drive(-1,  0); break;
@@ -361,27 +389,27 @@ void setup()
 
 void loop()
 {
-  unsigned long now = millis();
   handleCommands();
+  unsigned long now = millis();   // after handleCommands(), so timestamps set there are never newer than now
 
   // If executing a cell advance, update its pulsed steps
   if (advancingCell) {
     updateAdvanceCell(now);
   }
   // When idle (not in the middle of a forward pulse), sample sensors periodically in BOTH modes!
-  else if (now - lastSense >= SENSE_MS) {
+  else if (since(now, lastSense) >= SENSE_MS) {
     lastSense = now;
     readSensors();
   }
 
   // Periodic telemetry stream in both modes
-  if (now - lastTelem >= TELEM_MS) {
+  if (since(now, lastTelem) >= TELEM_MS) {
     lastTelem = now;
     sendTelemetry();
   }
 
   // Dead-man watchdog for manual driving (stops motors if no command received for 400 ms)
-  if (mode == MANUAL && !advancingCell && now - lastCmd > MANUAL_TIMEOUT_MS) {
+  if (mode == MANUAL && !advancingCell && since(now, lastCmd) > MANUAL_TIMEOUT_MS) {
     brake();
   }
 }
