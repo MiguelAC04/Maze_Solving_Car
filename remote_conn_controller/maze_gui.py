@@ -53,6 +53,7 @@ class MazeApp(tk.Tk):
         self.step_delay_var = tk.DoubleVar(value=0.8)
         self._manual_held_key = None
         self._manual_loop_active = False
+        self._last_telemetry = None  # (dL, dC, dR, timestamp) of the latest telemetry line
 
         # Bluetooth Client
         self.client = CarBluetoothClient(
@@ -479,17 +480,17 @@ class MazeApp(tk.Tk):
             self.client.send_manual_cmd(cmd_char)
 
     # ---------------- PLANNING ----------------
-    def calculate_path(self):
+    def _solve(self, start, goal):
+        """Runs the selected search algorithm. Returns (path or None, display name)."""
         algo = self.algo_var.get()
         if algo == "bfs":
-            path = solve_bfs(self.maze, self.start_pos, self.goal_pos)
-            name = "BFS (Breadth-First)"
-        elif algo == "dfs":
-            path = solve_dfs(self.maze, self.start_pos, self.goal_pos)
-            name = "DFS (Depth-First)"
-        else:
-            path = solve_astar(self.maze, self.start_pos, self.goal_pos)
-            name = "A* (Manhattan Distance)"
+            return solve_bfs(self.maze, start, goal), "BFS (Breadth-First)"
+        if algo == "dfs":
+            return solve_dfs(self.maze, start, goal), "DFS (Depth-First)"
+        return solve_astar(self.maze, start, goal), "A* (Manhattan Distance)"
+
+    def calculate_path(self):
+        path, name = self._solve(self.start_pos, self.goal_pos)
 
         self.planned_path = path or []
         if path:
@@ -532,64 +533,15 @@ class MazeApp(tk.Tk):
             action = self.planned_actions[idx]
             self.log(f"[EXEC] Step {idx + 1}/{len(self.planned_actions)}: Action '{action}'")
 
-            if self.sim_mode.get():
-                time.sleep(0.5)
-                dL, dC, dR = (12, 100, 12)
-                ok = True
-            else:
-                ok, dL, dC, dR = self.client.send_action_and_wait(action, timeout_sec=15.0)
-                if not ok:
-                    self.log("[!] Action failed or timed out. Stopping plan execution.")
-                    break
+            ok, dL, dC, dR = self._execute_action(action, sim_delay=0.5, post_turn_settle=True)
+            if not ok:
+                self.log("[!] Action failed or timed out. Stopping plan execution.")
+                break
 
-                # Post-turn settle delay: let vibrations dissipate before next action
-                if action in ('L', 'R', 'U'):
-                    time.sleep(0.3)
-
-            next_idx = idx + 1
-            if next_idx < len(self.planned_poses):
-                pose = self.planned_poses[next_idx]
-                self.car_pos = (pose[0], pose[1])
-                self.car_heading = pose[2]
-
-            # Sensor-Based Self-Correction
-            if self.auto_correct_var.get() and not self.sim_mode.get():
-                cur_path_idx = min(len(self.planned_path) - 1, max(0, next_idx // 2))
-                corr_x, corr_y, corr_idx, was_corrected, confidence, reason = localize_and_verify(
-                    self.maze, self.planned_path, cur_path_idx, dL, dC, dR, self.car_heading
-                )
-
-                if was_corrected and confidence == "high":
-                    self.log(f"[🎯 LOCALIZATION] {reason}")
-                    self.car_pos = (corr_x, corr_y)
-                    self.current_action_idx = corr_idx
-                elif was_corrected and confidence == "low":
-                    self.log(f"[⚠️ LOCALIZATION] Low-confidence: {reason} (keeping assumed position)")
-                    self.current_action_idx = next_idx
-                elif not was_corrected and confidence == "mismatch" and action == 'N':
-                    # Undershoot detection: signature doesn't match next cell,
-                    # and front is clear — try one corrective forward pulse
-                    if dC > 15:
-                        self.log(f"[🔄 UNDERSHOOT] {reason} — sending corrective 'N'...")
-                        retry_ok, dL2, dC2, dR2 = self.client.send_action_and_wait('N', timeout_sec=12.0)
-                        if retry_ok:
-                            # Re-verify with new sensor data
-                            _, _, _, re_ok, re_conf, re_reason = localize_and_verify(
-                                self.maze, self.planned_path, cur_path_idx, dL2, dC2, dR2, self.car_heading
-                            )
-                            if re_ok and re_conf == "high":
-                                self.log(f"[✅ RECOVERY] Corrective move succeeded: {re_reason}")
-                            else:
-                                self.log(f"[ℹ️ RECOVERY] Corrective move done, proceeding (sensor: L:{dL2} C:{dC2} R:{dR2})")
-                    self.current_action_idx = next_idx
-                else:
-                    self.current_action_idx = next_idx
-            else:
-                self.current_action_idx = next_idx
-
+            self._apply_action_result(idx, action, dL, dC, dR)
             self.after(0, self.draw_grid)
 
-            # Inter-step cooldown & pause window (allows human inspection & 5° micro-nudges)
+            # Inter-step cooldown & pause window (allows human inspection & 5 degree micro-nudges)
             if self.is_running and self.current_action_idx < len(self.planned_actions):
                 cooldown = max(0.35, self.step_delay_var.get())
                 elapsed = 0.0
@@ -607,7 +559,99 @@ class MazeApp(tk.Tk):
             self.log("[🎉] GOAL REACHED! Successfully completed maze navigation!")
             self.after(0, lambda: messagebox.showinfo("Mission Success", "The car has reached the goal!"))
 
+    def _execute_action(self, action, sim_delay, post_turn_settle):
+        """Runs one atomic action (real or simulated). Returns (ok, dL, dC, dR)."""
+        if self.sim_mode.get():
+            time.sleep(sim_delay)
+            return True, 12, 100, 12
+        ok, dL, dC, dR = self.client.send_action_and_wait(action, timeout_sec=15.0)
+        if ok and post_turn_settle and action in ('L', 'R', 'U'):
+            time.sleep(0.3)  # let vibrations dissipate before the next action
+        return ok, dL, dC, dR
+
+    def _cells_travelled(self, action_count):
+        """Number of cell moves ('N') among the first `action_count` actions of the current plan.
+        This is the index into planned_path of the cell the car should currently occupy."""
+        return sum(1 for a in self.planned_actions[:action_count] if a == 'N')
+
+    def _apply_action_result(self, idx, action, dL, dC, dR):
+        """Advances the believed pose after a completed action, then verifies it against the sensors.
+        The plan cursor always advances by exactly one action; localization never rewinds it."""
+        next_idx = idx + 1
+        if next_idx < len(self.planned_poses):
+            pose = self.planned_poses[next_idx]
+            self.car_pos = (pose[0], pose[1])
+            self.car_heading = pose[2]
+        self.current_action_idx = next_idx
+
+        # Only a cell move can change the cell, so turns and nudges are never used to localize.
+        if action != 'N' or not self.auto_correct_var.get() or self.sim_mode.get():
+            return
+        self._verify_position(self._cells_travelled(next_idx), dL, dC, dR)
+
+    def _fresh_reading(self, min_age=0.15, timeout=1.0):
+        """Returns a (dL, dC, dR) telemetry sample taken at least `min_age` s from now, or None."""
+        t0 = time.time()
+        deadline = t0 + timeout
+        while time.time() < deadline:
+            sample = self._last_telemetry
+            if sample and sample[3] >= t0 + min_age:
+                return sample[0], sample[1], sample[2]
+            time.sleep(0.05)
+        return None
+
+    def _verify_position(self, cell_idx, dL, dC, dR):
+        """Compares the sensors with the walls expected at the believed cell.
+        A correction is applied only if a second, independent stationary reading agrees."""
+        cx, cy, _, _, conf, reason = localize_and_verify(
+            self.maze, self.planned_path, cell_idx, dL, dC, dR, self.car_heading
+        )
+        if conf == "verified":
+            return
+        if conf == "low":
+            self.log(f"[⚠️ LOCALIZATION] Low-confidence: {reason} (keeping assumed position)")
+            return
+
+        fresh = self._fresh_reading()
+        if fresh is None:
+            self.log(f"[⚠️ LOCALIZATION] {reason} Could not get a second reading; keeping assumed position.")
+            return
+        cx2, cy2, _, _, conf2, reason2 = localize_and_verify(
+            self.maze, self.planned_path, cell_idx, *fresh, self.car_heading
+        )
+
+        if conf == "high":
+            if conf2 == "high" and (cx2, cy2) == (cx, cy):
+                self.log(f"[🎯 LOCALIZATION] {reason} Confirmed by second reading; replanning from ({cx},{cy}).")
+                self.car_pos = (cx, cy)
+                self._replan_from(self.car_pos, self.car_heading)
+            else:
+                self.log(f"[⚠️ LOCALIZATION] Correction not confirmed by second reading ({reason2}); keeping assumed position.")
+        elif conf2 == "mismatch":
+            # Neither reading matches the expected cell or its route neighbors. Do not move the car.
+            self.log(f"[⚠️ LOCALIZATION] {reason} Confirmed on second reading. Pausing so you can trim the heading.")
+            if self.is_running:
+                self.is_paused = True
+                self.after(0, lambda: self.btn_pause.config(text="▶ Resume"))
+
+    def _replan_from(self, pos, heading):
+        """Recomputes the plan from the believed pose and restarts the plan cursor."""
+        path = self._solve(pos, self.goal_pos)[0]
+        if not path:
+            self.log(f"[!] No path from {pos} to {self.goal_pos} after correction. Pausing.")
+            if self.is_running:
+                self.is_paused = True
+            return
+        actions, poses = path_to_actions(path, heading)
+        self.planned_path = path
+        self.planned_poses = poses
+        self.planned_actions = actions
+        self.current_action_idx = 0
+        self.log(f"[Planner] Replanned from {pos}: {len(actions)} actions -> {' '.join(actions)}")
+
     def step_action(self):
+        if self.is_running:
+            return
         if self.current_action_idx >= len(self.planned_actions):
             self.calculate_path()
             if not self.planned_actions:
@@ -618,37 +662,10 @@ class MazeApp(tk.Tk):
         self.log(f"[STEP] Single action: '{action}'")
 
         def _step_worker():
-            if self.sim_mode.get():
-                time.sleep(0.2)
-                dL, dC, dR = (12, 100, 12)
-            else:
-                ok, dL, dC, dR = self.client.send_action_and_wait(action, timeout_sec=15.0)
-                if not ok:
-                    return
-
-            next_idx = idx + 1
-            if next_idx < len(self.planned_poses):
-                pose = self.planned_poses[next_idx]
-                self.car_pos = (pose[0], pose[1])
-                self.car_heading = pose[2]
-
-            if self.auto_correct_var.get() and not self.sim_mode.get():
-                cur_path_idx = min(len(self.planned_path) - 1, max(0, next_idx // 2))
-                corr_x, corr_y, corr_idx, was_corrected, confidence, reason = localize_and_verify(
-                    self.maze, self.planned_path, cur_path_idx, dL, dC, dR, self.car_heading
-                )
-                if was_corrected and confidence == "high":
-                    self.log(f"[🎯 LOCALIZATION] {reason}")
-                    self.car_pos = (corr_x, corr_y)
-                    self.current_action_idx = corr_idx
-                elif was_corrected and confidence == "low":
-                    self.log(f"[⚠️ LOCALIZATION] Low-confidence: {reason} (keeping assumed position)")
-                    self.current_action_idx = next_idx
-                else:
-                    self.current_action_idx = next_idx
-            else:
-                self.current_action_idx = next_idx
-
+            ok, dL, dC, dR = self._execute_action(action, sim_delay=0.2, post_turn_settle=False)
+            if not ok:
+                return
+            self._apply_action_result(idx, action, dL, dC, dR)
             self.after(0, self.draw_grid)
 
         threading.Thread(target=_step_worker, daemon=True).start()
@@ -740,6 +757,7 @@ class MazeApp(tk.Tk):
                 self.btn_connect.config(text="Disconnect")
 
     def _on_telemetry_received(self, dL, dC, dR, mode):
+        self._last_telemetry = (dL, dC, dR, time.time())
         # Update prominent live telemetry banner without choking the GUI log
         mode_str = "MANUAL" if mode == 'M' else "RPC_AUTO"
         self.after(0, lambda: self.lbl_telemetry.config(
@@ -751,6 +769,9 @@ class MazeApp(tk.Tk):
         self.after(0, lambda: self.log(msg))
 
     def log(self, text):
+        if threading.current_thread() is not threading.main_thread():
+            self.after(0, lambda: self.log(text))
+            return
         timestamp = time.strftime("%H:%M:%S")
         self.txt_log.insert(tk.END, f"[{timestamp}] {text}\n")
         self.txt_log.see(tk.END)
