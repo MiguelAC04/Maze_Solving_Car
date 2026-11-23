@@ -19,6 +19,12 @@ def find_outgoing_bluetooth_ports():
     return candidates
 
 
+def _normalize_action(char):
+    """Maps a command character to the action name the car reports in its ACK."""
+    c = char.upper()
+    return {'[': '<', ']': '>'}.get(c, c)
+
+
 class CarBluetoothClient:
     """Manages serial connection, telemetry streaming, manual driving, and synchronous RPC commands."""
 
@@ -29,9 +35,14 @@ class CarBluetoothClient:
         self.on_log = on_log              # Callback: fn(text)
         self._reader_thread = None
 
+        # One atomic action may be in flight at a time (_cmd_lock). _state_lock guards the fields
+        # shared with the reader thread.
+        self._cmd_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._ack_event = threading.Event()
-        self._last_ack_action = None
-        self._last_ack_sensors = (100, 100, 100)
+        self._expected_action = None   # ACK action name we are waiting for, or None when idle
+        self._ack_sensors = None       # (dL, dC, dR) from the matching ACK
+        self._stopped = False          # set by emergency_stop / ACK:STOP to release the waiter
 
     def log(self, msg):
         if self.on_log:
@@ -75,7 +86,10 @@ class CarBluetoothClient:
         return self.ser is not None and self.ser.is_open
 
     def emergency_stop(self):
-        """Immediately halts all motors."""
+        """Immediately halts all motors and releases any thread waiting for an ACK."""
+        with self._state_lock:
+            self._stopped = True
+            self._ack_event.set()
         if self.is_connected():
             try:
                 self.ser.write(b'S')
@@ -91,42 +105,64 @@ class CarBluetoothClient:
             except Exception as e:
                 self.log(f"[!] Error sending manual command: {e}")
 
-    def send_action_and_wait(self, action_char, timeout_sec=15.0):
+    def send_action_and_wait(self, action_char, timeout_sec=15.0, block=True):
         """
-        Sends an atomic action ('N', 'L', 'R', 'U', '<', '>') and blocks until ACK:DONE is received.
-        Returns: (success: bool, dL: int, dC: int, dR: int)
+        Sends an atomic action ('N', 'L', 'R', 'U', '<', '>') and blocks until the matching
+        ACK:DONE arrives. Only one action can be in flight: with block=False a second caller is
+        rejected instead of waiting.
+        Returns: (success: bool, dL: int, dC: int, dR: int). Fails on timeout, rejection or stop.
         """
+        fail = (False, 100, 100, 100)
         if not self.is_connected():
             self.log("[!] Cannot send action: Not connected to car.")
-            return False, 100, 100, 100
+            return fail
 
-        self._ack_event.clear()
-        self._last_ack_action = None
-
+        if not self._cmd_lock.acquire(blocking=block):
+            self.log(f"[!] Action '{action_char}' rejected: another action is still in progress.")
+            return fail
         try:
-            cmd = action_char.upper().encode()
-            self.ser.write(cmd)
-            self.log(f"-> Sent action: '{action_char}' (waiting for car ACK)...")
-        except Exception as e:
-            self.log(f"[!] Serial write failed: {e}")
-            return False, 100, 100, 100
+            expected = _normalize_action(action_char)
+            with self._state_lock:
+                self._expected_action = expected
+                self._ack_sensors = None
+                self._stopped = False
+                self._ack_event.clear()
 
-        signaled = self._ack_event.wait(timeout=timeout_sec)
-        if not signaled:
-            self.log(f"[!] Action '{action_char}' timed out after {timeout_sec:.1f}s.")
-            return False, 100, 100, 100
+            try:
+                self.ser.write(action_char.upper().encode())
+                self.log(f"-> Sent action: '{action_char}' (waiting for car ACK)...")
+            except Exception as e:
+                self.log(f"[!] Serial write failed: {e}")
+                with self._state_lock:
+                    self._expected_action = None
+                return fail
 
-        dL, dC, dR = self._last_ack_sensors
-        self.log(f"[+] ACK:DONE for '{self._last_ack_action}' (L:{dL} C:{dC} R:{dR})")
-        return True, dL, dC, dR
+            signaled = self._ack_event.wait(timeout=timeout_sec)
+            with self._state_lock:
+                stopped = self._stopped
+                sensors = self._ack_sensors
+                self._expected_action = None   # ACKs that arrive after this point are ignored
+
+            if stopped:
+                self.log(f"[!] Action '{action_char}' interrupted by stop.")
+                return fail
+            if not signaled or sensors is None:
+                self.log(f"[!] Action '{action_char}' timed out after {timeout_sec:.1f}s.")
+                return fail
+
+            dL, dC, dR = sensors
+            self.log(f"[+] ACK:DONE for '{expected}' (L:{dL} C:{dC} R:{dR})")
+            return True, dL, dC, dR
+        finally:
+            self._cmd_lock.release()
 
     def nudge_left(self):
-        """Sends a 5-degree left micro-turn nudge."""
-        return self.send_action_and_wait('<', timeout_sec=5.0)
+        """Sends a 5-degree left micro-turn nudge (rejected if another action is in progress)."""
+        return self.send_action_and_wait('<', timeout_sec=5.0, block=False)
 
     def nudge_right(self):
-        """Sends a 5-degree right micro-turn nudge."""
-        return self.send_action_and_wait('>', timeout_sec=5.0)
+        """Sends a 5-degree right micro-turn nudge (rejected if another action is in progress)."""
+        return self.send_action_and_wait('>', timeout_sec=5.0, block=False)
 
     def _reader_loop(self):
         """Asynchronously reads lines, parses telemetry and ACK events."""
@@ -136,21 +172,34 @@ class CarBluetoothClient:
                 if not raw:
                     continue
 
-                # Parse ACK:DONE <ACTION> L:<cm> C:<cm> R:<cm>
+                # ACK:STOP releases whoever is waiting for an action to finish
+                if raw.startswith("ACK:STOP"):
+                    with self._state_lock:
+                        if self._expected_action is not None:
+                            self._stopped = True
+                            self._ack_event.set()
+                    self.log(f"[CAR] {raw}")
+                    continue
+
+                # Parse ACK:DONE <ACTION> L:<cm> C:<cm> R:<cm>; only the awaited action releases the waiter
                 if raw.startswith("ACK:DONE"):
                     parts = raw.split()
-                    if len(parts) >= 5:
+                    try:
                         action = parts[1]
-                        try:
-                            dL = int(parts[2].split(':')[1])
-                            dC = int(parts[3].split(':')[1])
-                            dR = int(parts[4].split(':')[1])
-                            self._last_ack_action = action
-                            self._last_ack_sensors = (dL, dC, dR)
+                        sensors = (int(parts[2].split(':')[1]),
+                                   int(parts[3].split(':')[1]),
+                                   int(parts[4].split(':')[1]))
+                    except (IndexError, ValueError):
+                        self.log(f"[!] Malformed ACK ignored: {raw}")
+                        continue
+                    with self._state_lock:
+                        if self._expected_action is not None and _normalize_action(action) == self._expected_action:
+                            self._ack_sensors = sensors
                             self._ack_event.set()
-                        except Exception:
-                            pass
-                    self.log(f"[CAR] {raw}")
+                            matched = True
+                        else:
+                            matched = False
+                    self.log(f"[CAR] {raw}" if matched else f"[CAR] {raw} (unexpected ACK ignored)")
                     continue
 
                 # Parse Telemetry: L:12 C:40 R:12 M:A

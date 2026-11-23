@@ -53,6 +53,7 @@ class MazeApp(tk.Tk):
         self.step_delay_var = tk.DoubleVar(value=0.8)
         self._manual_held_key = None
         self._manual_loop_active = False
+        self._worker = None          # thread running the plan or a single step
         self._last_telemetry = None  # (dL, dC, dR, timestamp) of the latest telemetry line
 
         # Bluetooth Client
@@ -513,8 +514,11 @@ class MazeApp(tk.Tk):
         self.draw_grid()
 
     # ---------------- AUTONOMOUS EXECUTION & LOCALIZATION ----------------
+    def _worker_alive(self):
+        return self._worker is not None and self._worker.is_alive()
+
     def run_plan(self):
-        if self.is_running:
+        if self.is_running or self._worker_alive():
             return
         if not self.planned_actions:
             self.calculate_path()
@@ -524,7 +528,8 @@ class MazeApp(tk.Tk):
 
         self.is_running = True
         self.btn_run.config(state=tk.DISABLED)
-        threading.Thread(target=self._run_worker, daemon=True).start()
+        self._worker = threading.Thread(target=self._run_worker, daemon=True)
+        self._worker.start()
 
     def _run_worker(self):
         self.log("[*] Starting autonomous route execution...")
@@ -535,7 +540,10 @@ class MazeApp(tk.Tk):
 
             ok, dL, dC, dR = self._execute_action(action, sim_delay=0.5, post_turn_settle=True)
             if not ok:
-                self.log("[!] Action failed or timed out. Stopping plan execution.")
+                if self.is_running:
+                    self.log("[!] Action failed or timed out. Stopping plan execution.")
+                else:
+                    self.log("[🛑] Plan execution aborted by stop.")
                 break
 
             self._apply_action_result(idx, action, dL, dC, dR)
@@ -650,7 +658,7 @@ class MazeApp(tk.Tk):
         self.log(f"[Planner] Replanned from {pos}: {len(actions)} actions -> {' '.join(actions)}")
 
     def step_action(self):
-        if self.is_running:
+        if self.is_running or self._worker_alive():
             return
         if self.current_action_idx >= len(self.planned_actions):
             self.calculate_path()
@@ -668,7 +676,8 @@ class MazeApp(tk.Tk):
             self._apply_action_result(idx, action, dL, dC, dR)
             self.after(0, self.draw_grid)
 
-        threading.Thread(target=_step_worker, daemon=True).start()
+        self._worker = threading.Thread(target=_step_worker, daemon=True)
+        self._worker.start()
 
     def toggle_pause(self):
         if not self.is_running:
@@ -689,7 +698,7 @@ class MazeApp(tk.Tk):
         dir_name = "Left" if dir_char in ('<', '[') else "Right"
         self.log(f"[TRIM] Nudging 5° {dir_name}...")
         threading.Thread(
-            target=lambda: self.client.send_action_and_wait(dir_char, timeout_sec=4.0),
+            target=lambda: self.client.send_action_and_wait(dir_char, timeout_sec=4.0, block=False),
             daemon=True
         ).start()
 
@@ -698,7 +707,8 @@ class MazeApp(tk.Tk):
         self.is_paused = False
         if hasattr(self, 'btn_pause'):
             self.btn_pause.config(text="⏸ Pause")
-        self.btn_run.config(state=tk.NORMAL)
+        if not self._worker_alive():
+            self.btn_run.config(state=tk.NORMAL)   # otherwise the worker re-enables it when it exits
         self._manual_loop_active = False
         self._manual_held_key = None
         self.client.emergency_stop()
