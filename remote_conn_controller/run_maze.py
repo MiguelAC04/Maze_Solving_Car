@@ -6,14 +6,14 @@ import time
 
 try:
     from .maze_planner import (
-        MazeGrid, solve_bfs, solve_dfs, solve_astar, path_to_actions,
+        MazeGrid, solve_bfs, solve_dfs, solve_astar, build_orders, orders_summary,
         NORTH, EAST, SOUTH, WEST, HEADING_NAMES
     )
     from .car_client import CarBluetoothClient
     from .maze_gui import MazeApp
 except ImportError:
     from maze_planner import (
-        MazeGrid, solve_bfs, solve_dfs, solve_astar, path_to_actions,
+        MazeGrid, solve_bfs, solve_dfs, solve_astar, build_orders, orders_summary,
         NORTH, EAST, SOUTH, WEST, HEADING_NAMES
     )
     from car_client import CarBluetoothClient
@@ -58,9 +58,11 @@ def run_cli(args):
         print(f"[!] {name} could not find a path to the goal!")
         sys.exit(1)
 
-    actions, poses = path_to_actions(path, heading)
+    orders = build_orders(grid, path, heading)
     print(f"[+] {name} Path found ({len(path)} cells): {path}")
-    print(f"[+] Action sequence ({len(actions)} steps): {actions}")
+    print(f"[+] Orders ({len(orders)}): {orders_summary(orders)}")
+    for order in orders:
+        print(f"      {order.to_line()}")
 
     if args.dry_run:
         print("[*] Dry-run complete. Exiting without robot connection.")
@@ -74,14 +76,17 @@ def run_cli(args):
 
     print("\n[*] Starting execution...")
     try:
-        for i, action in enumerate(actions):
-            print(f"--> Step {i + 1}/{len(actions)}: Executing '{action}'...")
-            ok, dL, dC, dR = client.send_action_and_wait(action, timeout_sec=15.0)
+        completed = True
+        for i, order in enumerate(orders):
+            print(f"--> Order {i + 1}/{len(orders)}: {order.to_line()}")
+            ok, dL, dC, dR = client.send_order_and_wait(order)
             if not ok:
-                print(f"[!] Step {i + 1} failed or timed out. Aborting.")
+                print(f"[!] Order {i + 1} failed or timed out. Aborting.")
+                completed = False
                 break
             time.sleep(0.4)
-        print("\n[🎉] Mission completed successfully!")
+        if completed:
+            print("\n[🎉] Mission completed successfully!")
     except KeyboardInterrupt:
         print("\n[!] Interrupted by user.")
     finally:

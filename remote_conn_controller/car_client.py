@@ -25,6 +25,19 @@ def _normalize_action(char):
     return {'[': '<', ']': '>'}.get(c, c)
 
 
+# The car's SoftwareSerial port drops incoming bytes while it is transmitting, so an order
+# line can arrive damaged. The car confirms every good line with ACK:START; without it the
+# line is sent again. A resend cannot run an order twice: while an order runs, the car
+# ignores everything except stop bytes.
+ORDER_RECEIPT_TIMEOUT_S = 0.8
+ORDER_SEND_ATTEMPTS = 3
+
+
+def order_timeout_s(order):
+    """Generous time limit for one order: square-up searches can take several seconds."""
+    return 20.0 + 6.0 * order.cells
+
+
 class CarBluetoothClient:
     """Manages serial connection, telemetry streaming, manual driving, and synchronous RPC commands."""
 
@@ -43,6 +56,8 @@ class CarBluetoothClient:
         self._expected_action = None   # ACK action name we are waiting for, or None when idle
         self._ack_sensors = None       # (dL, dC, dR) from the matching ACK
         self._stopped = False          # set by emergency_stop / ACK:STOP to release the waiter
+        self._receipt_event = threading.Event()   # set when the car answers an order line
+        self._receipt_ok = False                   # True for ACK:START (or DONE), False for ACK:ERR
 
     def log(self, msg):
         if self.on_log:
@@ -86,19 +101,24 @@ class CarBluetoothClient:
         return self.ser is not None and self.ser.is_open
 
     def emergency_stop(self):
-        """Immediately halts all motors and releases any thread waiting for an ACK."""
+        """Immediately halts all motors and releases any thread waiting for an ACK.
+        The stop byte is sent twice, 60 ms apart, in case the car was transmitting and missed
+        the first one."""
         with self._state_lock:
             self._stopped = True
             self._ack_event.set()
+            self._receipt_event.set()
         if self.is_connected():
             try:
+                self.ser.write(b'S')
+                time.sleep(0.06)
                 self.ser.write(b'S')
                 self.log("[!] Emergency STOP sent.")
             except Exception as e:
                 self.log(f"[!] Error sending stop: {e}")
 
     def send_manual_cmd(self, char_cmd):
-        """Sends a manual driving character ('F', 'B', 'L', 'R', 'S', '1'-'9', etc.)."""
+        """Sends a manual driving character ('F', 'B', 'A', 'D', 'S', '1'-'9', etc.)."""
         if self.is_connected():
             try:
                 self.ser.write(char_cmd.upper().encode())
@@ -107,32 +127,44 @@ class CarBluetoothClient:
 
     def send_action_and_wait(self, action_char, timeout_sec=15.0, block=True):
         """
-        Sends an atomic action ('N', 'L', 'R', 'U', '<', '>') and blocks until the matching
-        ACK:DONE arrives. Only one action can be in flight: with block=False a second caller is
-        rejected instead of waiting.
+        Sends a single-byte action ('<', '>', 'T') and blocks until the matching ACK:DONE arrives.
+        Only one action can be in flight: with block=False a second caller is rejected instead
+        of waiting.
         Returns: (success: bool, dL: int, dC: int, dR: int). Fails on timeout, rejection or stop.
         """
+        return self._run_action(action_char.upper().encode(), _normalize_action(action_char),
+                                label=action_char, timeout_sec=timeout_sec, block=block,
+                                needs_receipt=False)
+
+    def send_order_and_wait(self, order, block=True):
+        """
+        Sends one order line (see maze_planner.Order.to_line) and blocks until the car reports
+        it done. The line is resent if the car does not confirm it (ACK:START).
+        Returns: (success: bool, dL: int, dC: int, dR: int) with the car's final readings.
+        """
+        line = order.to_line()
+        return self._run_action((line + "\n").encode(), order.action, label=line,
+                                timeout_sec=order_timeout_s(order), block=block,
+                                needs_receipt=True)
+
+    def _run_action(self, payload, expected, label, timeout_sec, block, needs_receipt):
         fail = (False, 100, 100, 100)
         if not self.is_connected():
             self.log("[!] Cannot send action: Not connected to car.")
             return fail
 
         if not self._cmd_lock.acquire(blocking=block):
-            self.log(f"[!] Action '{action_char}' rejected: another action is still in progress.")
+            self.log(f"[!] Action '{label}' rejected: another action is still in progress.")
             return fail
         try:
-            expected = _normalize_action(action_char)
             with self._state_lock:
                 self._expected_action = expected
                 self._ack_sensors = None
                 self._stopped = False
                 self._ack_event.clear()
 
-            try:
-                self.ser.write(action_char.upper().encode())
-                self.log(f"-> Sent action: '{action_char}' (waiting for car ACK)...")
-            except Exception as e:
-                self.log(f"[!] Serial write failed: {e}")
+            sent = self._send_until_received(payload, label) if needs_receipt else self._write(payload, label)
+            if not sent:
                 with self._state_lock:
                     self._expected_action = None
                 return fail
@@ -144,17 +176,45 @@ class CarBluetoothClient:
                 self._expected_action = None   # ACKs that arrive after this point are ignored
 
             if stopped:
-                self.log(f"[!] Action '{action_char}' interrupted by stop.")
+                self.log(f"[!] Action '{label}' interrupted by stop.")
                 return fail
             if not signaled or sensors is None:
-                self.log(f"[!] Action '{action_char}' timed out after {timeout_sec:.1f}s.")
+                self.log(f"[!] Action '{label}' timed out after {timeout_sec:.1f}s.")
                 return fail
 
             dL, dC, dR = sensors
-            self.log(f"[+] ACK:DONE for '{expected}' (L:{dL} C:{dC} R:{dR})")
+            self.log(f"[+] ACK:DONE for '{label}' (L:{dL} C:{dC} R:{dR})")
             return True, dL, dC, dR
         finally:
             self._cmd_lock.release()
+
+    def _write(self, payload, label):
+        try:
+            self.ser.write(payload)
+            self.log(f"-> Sent '{label}' (waiting for car ACK)...")
+            return True
+        except Exception as e:
+            self.log(f"[!] Serial write failed: {e}")
+            return False
+
+    def _send_until_received(self, payload, label):
+        """Writes an order line until the car confirms it. Returns False if it never does."""
+        for attempt in range(1, ORDER_SEND_ATTEMPTS + 1):
+            with self._state_lock:
+                self._receipt_ok = False
+                self._receipt_event.clear()
+            if not self._write(payload, label):
+                return False
+            self._receipt_event.wait(timeout=ORDER_RECEIPT_TIMEOUT_S)
+            with self._state_lock:
+                received, stopped = self._receipt_ok, self._stopped
+            if stopped:
+                return True   # the waiter reports the stop
+            if received:
+                return True
+            self.log(f"[!] Car did not confirm '{label}' (attempt {attempt}/{ORDER_SEND_ATTEMPTS}).")
+        self.log(f"[!] Giving up on '{label}': the car never confirmed it.")
+        return False
 
     def nudge_left(self):
         """Sends a 5-degree left micro-turn nudge (rejected if another action is in progress)."""
@@ -178,6 +238,19 @@ class CarBluetoothClient:
                         if self._expected_action is not None:
                             self._stopped = True
                             self._ack_event.set()
+                            self._receipt_event.set()
+                    self.log(f"[CAR] {raw}")
+                    continue
+
+                # ACK:START <action> confirms an order line; ACK:ERR means it arrived damaged
+                if raw.startswith("ACK:START") or raw.startswith("ACK:ERR"):
+                    parts = raw.split()
+                    started = raw.startswith("ACK:START")
+                    with self._state_lock:
+                        if self._expected_action is not None and (
+                                not started or (len(parts) > 1 and parts[1] == self._expected_action)):
+                            self._receipt_ok = started
+                            self._receipt_event.set()
                     self.log(f"[CAR] {raw}")
                     continue
 
@@ -196,6 +269,8 @@ class CarBluetoothClient:
                         if self._expected_action is not None and _normalize_action(action) == self._expected_action:
                             self._ack_sensors = sensors
                             self._ack_event.set()
+                            self._receipt_ok = True        # a DONE also proves the line arrived
+                            self._receipt_event.set()
                             matched = True
                         else:
                             matched = False

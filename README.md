@@ -1,8 +1,8 @@
 # Bluetooth Maze-Solving Car
 
-A two-wheeled robot that solves a 4×4 orthogonal maze. A **PC program plans the route** (BFS, DFS or A\*) and sends the car one atomic action at a time over Bluetooth. The **Arduino executes each action** (one cell forward, a 90° turn, a U-turn) and reports the distances measured by three ultrasonic sensors. The PC uses those readings to check, and if needed correct, where it thinks the car is. The car can also be driven manually from the keyboard.
+A two-wheeled robot that solves a 4×4 orthogonal maze. A **PC program plans the route** (BFS, DFS or A\*) and sends the car one order at a time over Bluetooth: a straight of one or more cells, a 90° turn or a U-turn. **Each order carries the sensor readings the car should see when it is done.** The **Arduino executes the order in closed loop**: it keeps its distance to the side walls while driving, stops on the expected front distance, and after a turn rotates in place until the readings match. It then reports the distances measured by three ultrasonic sensors, and the PC uses them to check, and if needed correct, where it thinks the car is. The car can also be driven manually from the keyboard.
 
-- **Arduino side** (`arduino_controller/arduino_controller.ino`): motor control, pulsed forward steps with active braking, three ultrasonic sensors, command parser, telemetry and acknowledgments.
+- **Arduino side** (`arduino_controller/arduino_controller.ino`): motor control, pulsed forward steps with active braking, three ultrasonic sensors, order parser, closed-loop straight and turn execution, telemetry and acknowledgments.
 - **PC side** (`remote_conn_controller/`): maze editor and mission-control GUI (Tkinter), path planning, sensor-based localization, Bluetooth client, headless CLI and a console keyboard driver.
 
 For the full developer handbook (physical parameters, firmware constants, protocol details, rules for contributors) see [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md).
@@ -42,14 +42,14 @@ For the full developer handbook (physical parameters, firmware constants, protoc
 The system is a **two-tier, model-based agent**:
 
 1. **PC (cognitive tier):** holds the maze model, the car's believed pose `(x, y, heading)`, plans the route and verifies the pose against the sensors.
-2. **Arduino (reflex tier):** executes single actions with corridor centering and front-wall protection, and acknowledges each one with fresh sensor readings.
+2. **Arduino (reflex tier):** executes each order in closed loop against the readings it expects (lane keeping, front-distance stop, square-up after turns) and acknowledges it with fresh sensor readings.
 
 ### Modes
 
 | Mode | How to enter | Behavior |
 |---|---|---|
 | **Manual** | `M`, or any manual driving key | The car obeys the driving keys. If no command arrives for 0.4 s it stops (dead-man watchdog). |
-| **RPC (autonomous)** | `P`, or any of `N`, `L`, `R`, `U` | The car executes atomic actions sent by the PC and answers each with `ACK:DONE`. |
+| **RPC (autonomous)** | `P`, or any `@` order line | The car executes the orders sent by the PC and answers each with `ACK:START` and then `ACK:DONE`. |
 
 The firmware boots in Manual mode. In both modes it streams a telemetry line every 200 ms.
 
@@ -189,9 +189,9 @@ python run_maze.py
 ```
 
 1. **Edit the maze:** click an internal border to toggle a wall. Choose **Set Start** or **Set Goal** and click a cell. Pick the initial heading. Save or load presets with the buttons.
-2. **Plan:** choose A\*, BFS or DFS. The path and the action sequence appear immediately (`N` forward, `L`/`R`/`U` turns).
+2. **Plan:** choose A\*, BFS or DFS. The path and the order list appear immediately (`N3` = 3 cells straight, `L`/`R`/`U` turns). The log shows each order line with its expected readings.
 3. **Connect:** choose or leave the port and click **Connect Car**. Tick **Simulate** to dry-run the plan on screen without a car.
-4. **Place the car** on the start cell facing the selected heading, then click **Run Plan**. Use **Pause**, **Step 1**, the 5° **trim** buttons, and **Reset Car to Start** (puts the believed pose back at the start so you can run again).
+4. **Place the car** on the start cell facing the selected heading, with the rear axle near the cell centre (the front sensor about 8 cm from the cell's front edge, the same pose the car has after a move). Then click **Run Plan**. Use **Pause**, **Step 1** (one order), the 5° **trim** buttons, and **Reset Car to Start** (puts the believed pose back at the start so you can run again).
 5. **Emergency stop:** `Space`, `Esc` or the red button stops the car and aborts the plan.
 
 The **Manual Driving** tab drives the car with the keyboard (see [section 8](#8-controls)).
@@ -208,7 +208,7 @@ python run_maze.py --cli --algo astar --dry-run --preset presets/spiral_user_maz
 python run_maze.py --cli --preset presets/spiral_user_maze.json --algo astar --port COM13
 ```
 
-The CLI executes the action list open-loop (it waits for each ACK but does not run localization). The default preset is `presets/simple_s_curve.json`.
+The CLI sends the same orders as the GUI, so the car corrects itself in the same way, but the CLI does not run PC-side localization or replanning. The default preset is `presets/simple_s_curve.json`.
 
 ### 7.3 Console keyboard driver
 
@@ -261,13 +261,34 @@ flowchart LR
     NANO --> DRV["L298N + 2 motors"]
 ```
 
-### 9.1 Commands (PC to car, one ASCII character each, case-insensitive)
+### 9.1 Orders (PC to car, one line each)
+
+An order is one line that starts with `@` and ends with a newline. It names the action and the readings the car should see when the action is done. Fields are separated by commas, because a space is the stop byte.
+
+```
+@N3,L16,C8,R16     straight 3 cells: keep 16 cm from the side walls, stop when the front reads 8 cm
+@R,L16,C48,R-      right turn: afterwards the left wall should read ~16 cm and the front ~48 cm
+```
+
+| Field | Straight (`N<cells>`) | Turn (`L`, `R`, `U`) |
+|---|---|---|
+| `L<cm>` / `R<cm>` | Distance to hold to that side wall. `-` if that side has no wall anywhere along the run. | Expected side reading after the turn. `-` if no wall. |
+| `C<cm>` | Front reading at which to stop. `-` if the wall ahead is beyond sensor range (the car then counts pulses). | Expected front reading after the turn. `-` if beyond range. |
+
+The PC computes the distances in `maze_planner.py` from the cell size (40 cm), the side-sensor span (8 cm, so 16 cm to a side wall when centred) and the front stop distance (8 cm, plus 40 cm per open cell beyond).
+
+| Reply | Meaning |
+|---|---|
+| `ACK:START <action>` | The line arrived intact and the car started the order. |
+| `ACK:DONE <action> L:<cm> C:<cm> R:<cm>` | Order finished. Readings are a median of three pings per sensor, car stationary. |
+| `ACK:STOP` | A stop byte arrived during the order. The car brakes immediately. |
+| `ACK:ERR bad order line` | The line was damaged or malformed. The car did not move. |
+| `NOTE: <text>` | Something the car could not verify (for example, expected walls not found during a square-up). |
+
+### 9.2 Single-byte commands (case-insensitive)
 
 | Byte | Action | Reply |
 |---|---|---|
-| `N` | Advance one cell (8 pulses with wall centering). Stops early if the front wall is within `FRONT_STOP_CM`. | `ACK:DONE N L:<cm> C:<cm> R:<cm>` |
-| `L` / `R` | 90° spin left / right | `ACK:DONE L ...` / `ACK:DONE R ...` |
-| `U` | 180° spin | `ACK:DONE U ...` |
 | `<` or `[` / `>` or `]` | About 5° trim left / right | `ACK:DONE < ...` / `ACK:DONE > ...` |
 | `T` | One timed 90° right turn (calibration) | `ACK:DONE T ...` |
 | `S` or space | Stop immediately, cancel any move | `ACK:STOP` |
@@ -275,21 +296,35 @@ flowchart LR
 | `F` `B` `A` `D` `G` `I` `H` `J` | Manual driving (switches to Manual mode) | none |
 | `1` to `9` | Manual speed level | `SPEED: <pwm>` |
 
-The sensor values in an ACK come from a **median of three pings per sensor**, taken after the car has braked and settled.
+Bare `N`, `L`, `R` and `U` bytes are ignored. Moves only come as `@` lines, so a line whose `@` was lost can never start a move.
 
-### 9.2 Telemetry (car to PC)
+### 9.3 Telemetry (car to PC)
 
 `L:<cm> C:<cm> R:<cm> M:<A or M>` every 200 ms in both modes. Distances are clipped to 100 cm. `M:A` means RPC mode and `M:M` means Manual mode. Event lines (`MODE: ...`, `SPEED: ...`, `Ready ...`) are also sent.
 
-### 9.3 Acknowledgment handling (`car_client.py`)
+### 9.4 Acknowledgment handling (`car_client.py`)
 
 - Only **one action can be in flight**. A second action is rejected (nudges) or waits (plan steps).
-- A reply releases the waiter only if its action name matches the command sent. Stale, unexpected or malformed ACKs are logged and ignored.
-- `ACK:STOP` and the emergency stop release the waiter immediately instead of waiting for the 15 s timeout.
+- `SoftwareSerial` drops incoming bytes while the car transmits, so an order line can arrive damaged. If no `ACK:START` (or `ACK:DONE`) arrives within 0.8 s, or the car answers `ACK:ERR`, the client sends the line again, up to 3 times. A resend cannot run an order twice: while an order runs, the car ignores every byte except stop bytes.
+- A reply releases the waiter only if its action name matches the order sent. Stale, unexpected or malformed ACKs are logged and ignored.
+- `ACK:STOP` and the emergency stop release the waiter immediately. The emergency stop sends `S` twice, 60 ms apart.
+- Time limit per order: 20 s plus 6 s per cell.
 
-### 9.4 Forward step mechanics (firmware)
+### 9.5 Order execution (firmware)
 
-Each forward move is a series of non-blocking pulses. Each pulse is: **kick** (25 ms at high PWM to break static friction), **roll** (80 ms at crawl PWM, with a small differential bias that steers away from a close wall), **active brake** (50 ms, motor windings shorted so the car does not coast on the smooth floor) and **settle** (40 ms, then a filtered sensor read and a telemetry line). A cell is 5 fast pulses followed by 3 slower precision pulses. The move ends early when the front distance is at or below `FRONT_STOP_CM`.
+Every motion is built from **pulses**: kick (25 ms at high PWM), roll (80 ms at crawl PWM), active brake (50 ms, motor windings shorted so the car does not coast on the smooth floor), settle (40 ms), then a median-of-3 reading and a telemetry line. Every wait checks for a stop byte, so straights, turns and searches can all be interrupted.
+
+**Straight order (`@N<cells>,...`)**
+
+1. **Align before driving.** If both side walls are in view and `L + R` is more than 4 cm above the expected corridor width (`L + R` from the order), the car is diagonal and it squares up between the side walls. If the side walls cannot be used and a front wall should be within 60 cm but is not seen, it squares up on the front wall. Then the front reading is compared with the expected start distance (`C + 40 × cells`); a mismatch is reported with a `NOTE`.
+2. **Drive pulses with lane keeping.** Before each pulse the car computes its lateral error from each side wall it sees near the hold distance (both walls: half the difference; one wall: distance error to that wall). Steering is 6 PWM per cm of error plus 8 PWM per cm the error changed since the last pulse, at most 40 PWM. The side sensors sit about 11 cm ahead of the rear axle, so a tilt also shows up as error, and correcting it corrects the heading. Gaps in a wall are skipped automatically.
+3. **Stop on the front target.** The remaining distance is `front reading − C` once the front reading is 60 cm or less, otherwise the planned distance minus the pulses driven (6 cm per fast pulse, 3 cm per slow pulse). The last 12 cm use slow pulses. The car never drives closer than 6 cm to anything ahead, and stops after 16 pulses per cell at most.
+
+**Turn order (`@L`, `@R`, `@U`)**
+
+1. If the front reads less than 8 cm, the car backs up with slow pulses, so the front corners clear the wall during the spin.
+2. Timed spin (`TURN_90_MS`, twice for `U`).
+3. **Square-up** on the expected walls within reach (front only if 60 cm or less). A flat wall keeps returning an echo at almost the same distance until it is tilted about 30 to 45°, so the car rotates in small steps (`SQUARE_STEP_MS`) to find the range of headings where all expected walls are seen at about their expected distance, then stops in the middle of that range. It searches at most 8 steps to each side. If the walls never match, it returns to the heading it started from and sends a `NOTE`. Without any wall in reach, the next straight corrects the heading while driving.
 
 ---
 
@@ -303,7 +338,7 @@ The maze is a grid with `x` from west to east and `y` from south to north. Cell 
 - **DFS:** LIFO stack, any path (demonstrates depth-first exploration).
 - **A\*:** priority queue with Manhattan distance, shortest path.
 
-`path_to_actions` converts the path into actions: `N` for a cell move, and `L`, `R` or `U` to face the next cell first.
+`path_to_actions` converts the path into actions: `N` for a cell move, and `L`, `R` or `U` to face the next cell first. `build_orders` then merges consecutive `N` moves into one straight order and attaches the expected readings to every order (see [section 9.1](#91-orders-pc-to-car-one-line-each)).
 
 ### 10.2 Maze file format
 
@@ -318,7 +353,7 @@ The maze is a grid with `x` from west to east and `y` from south to north. Cell 
 
 ### 10.3 Sensor-based localization
 
-After each completed **`N`** action the GUI compares the three distances with the walls the maze model predicts at the cell the car should be in. A distance below 28 cm counts as a wall. Turns and trims are never used to localize.
+After each completed **straight order** the GUI compares the three distances with the walls the maze model predicts at the cell where the straight should end. A distance below 28 cm counts as a wall. Turns and trims are never used to localize.
 
 1. **Signature matches:** nothing to do.
 2. **Mismatch that matches a neighboring cell on the route** (the car overshot or undershot): the GUI waits for a **second, independent stationary reading**. If the second reading agrees, it corrects the believed position and **replans from the corrected cell and heading**. The plan cursor is never rewound.
@@ -336,20 +371,31 @@ Defined at the top of `arduino_controller.ino`.
 | Constant | Default | Meaning |
 |---|---|---|
 | `KICK_PWM` / `KICK_MS` | 240 / 25 ms | High-power burst that starts the wheels moving |
-| `CRAWL_PWM` | 100 | Sustained forward PWM in fast pulses (the lowest speed level) |
-| `SLOW_KICK_PWM` / `SLOW_CRAWL_PWM` | 180 / 70 | Kick and crawl PWM in the 3 slow precision pulses |
-| `CELL_FAST_PULSES` / `CELL_SLOW_PULSES` | 5 / 3 | Pulses per cell move |
+| `CRAWL_PWM` | 100 | Sustained forward PWM in fast pulses |
+| `SLOW_KICK_PWM` / `SLOW_CRAWL_PWM` | 180 / 70 | Kick and crawl PWM of slow pulses (last 12 cm of a straight, backing up) |
 | `PULSE_ROLL_MS` | 80 ms | Duration of the roll phase of a pulse |
 | `BRAKE_MS` / `SETTLE_MS` | 50 / 40 ms | Active brake time and rest time before pinging |
 | `TURN_PWM` | 210 | Spin PWM (needs high torque against wheel scrub) |
 | `TURN_90_MS` | 300 ms | 90° spin duration. **Always calibrate.** |
-| `NUDGE_MS` | 30 ms | Duration of a heading trim (about 5°) |
-| `STEER_BIAS` | 25 | Differential PWM used to center the car between walls |
-| `FRONT_STOP_CM` | 8 | Front distance that ends a cell move |
-| `OPEN_CM` / `SIDE_MIN_CM` / `BALANCE_CM` | 30 / 5 / 3 | Side distances used for corridor centering |
+| `NUDGE_MS` | 30 ms | Duration of a manual heading trim (about 5°) |
+| `SQUARE_STEP_MS` | 40 ms | One rotation step of the square-up search (aim for about 6 to 8°) |
+| `SQUARE_MAX_STEPS` | 8 | Square-up searches at most this many steps to each side |
+| `FAST_PULSE_CM` / `SLOW_PULSE_CM` | 6 / 3 cm | Distance per pulse, used when no front wall is in reliable range. **Calibrate.** |
+| `SLOW_ZONE_CM` / `ARRIVED_CM` | 12 / 1 cm | Slow pulses inside the last 12 cm; done when 1 cm or less remains |
+| `FRONT_RELIABLE_CM` | 60 cm | Front readings beyond this are not used to stop or to square up |
+| `FRONT_SAFETY_CM` | 6 cm | Never drive closer than this to anything ahead |
+| `SPIN_ROOM_FRONT_CM` | 8 cm | Back up before a spin if the front reads less |
+| `MAX_PULSES_PER_CELL` | 16 | Safety limit for a straight |
+| `FRONT_MATCH_CM` | 12 cm | A front reading matches if within ±12 cm of the expected one |
+| `SIDE_MATCH_CM` | 8 cm | A side wall is in view if it reads at most expected + 8 cm |
+| `SIDE_SUM_TOLERANCE_CM` | 4 cm | `L + R` matches the corridor width within ±4 cm (absorbs error in the 8 cm sensor span) |
+| `STEER_PWM_PER_CM` / `STEER_PWM_PER_CM_CHANGE` / `STEER_MAX_PWM` | 6 / 8 / 40 | Lane-keeping gains and limit |
 | `SENSE_MS` / `TELEM_MS` | 80 / 200 ms | Idle sensing interval and telemetry interval |
 | `PING_GAP_MS` | 8 ms | Gap between the three pings of a filtered reading |
+| `ORDER_LINE_TIMEOUT_MS` | 80 ms | An order line whose bytes stop arriving for this long is rejected |
 | `MANUAL_TIMEOUT_MS` | 400 ms | Manual-mode dead-man watchdog |
+
+The PC-side geometry lives at the top of `maze_planner.py`: `CELL_CM = 40`, `SIDE_SENSOR_SPAN_CM = 8`, `FRONT_WALL_STOP_CM = 8`, `SENSOR_MAX_CM = 100`.
 
 ---
 
@@ -361,9 +407,11 @@ Test from the bottom up, so each failure points to one cause.
 2. **Radio link:** run `python car_monitor.py` or connect from the GUI. Telemetry should stream and the HC-06 LED should turn solid.
 3. **Manual driving, wheels lifted:** press `M`, then test `W`, `S`, `A`, `D`, `Q`, `E`. If a direction is reversed, swap the roles of motor 1 and motor 2 in `drive()`. Space must stop the wheels.
 4. **Turn calibration, on the floor, at the working battery level:** press `T` and adjust `TURN_90_MS` in steps of about 20 ms until it turns exactly 90°. Four presses should return the car to its original heading. Then check that `NUDGE_MS` actually moves the car about 5° on your floor, and raise it if it does not.
-5. **One cell:** run a single `N` in a corridor. Check that the car travels about 40 cm and stops about 8 cm from a front wall. If it stops closer, raise `FRONT_STOP_CM` or adjust the slow pulse settings.
-6. **Simulation:** tick **Simulate** in the GUI and run the plan to check the planner and the display.
-7. **Short plan, then the full maze:** use **Step 1** for the first runs. Read the `[LOCALIZATION]` log lines. Occasional warnings usually come from the sensors seeing a wall end or a corner post at an opening.
+5. **Pulse distance:** in a corridor whose far wall is beyond 100 cm, use **Step 1** on a 1-cell straight. The car should travel about 40 cm. If not, scale `FAST_PULSE_CM` and `SLOW_PULSE_CM`. Then check a straight that ends at a wall: it should stop with the front reading about 8 cm.
+6. **Square-up step:** check that one `SQUARE_STEP_MS` rotation turns the car about 6 to 8°. Smaller steps are more precise but make every turn slower. After a turn next to a wall, the ACK readings should be close to the order's expected values.
+7. **Lane keeping:** start a straight with the car 5 cm off-centre and slightly tilted. It should drift back to the centre within about one cell without oscillating. If it oscillates, lower `STEER_PWM_PER_CM` or raise `STEER_PWM_PER_CM_CHANGE`. If it corrects too slowly, raise `STEER_PWM_PER_CM`.
+8. **Simulation:** tick **Simulate** in the GUI and run the plan to check the planner and the display.
+9. **Short plan, then the full maze:** use **Step 1** for the first runs. Read the `NOTE:` and `[LOCALIZATION]` log lines. Occasional warnings usually come from the sensors seeing a wall end or a corner post at an opening.
 
 ---
 
@@ -379,7 +427,10 @@ Test from the bottom up, so each failure points to one cause.
 | `A` / `D` do nothing | Old firmware on the car | Flash the current firmware ([section 5.1](#51-arduino-firmware)) |
 | `A` / `D` trigger 90° turns | Old PC code with new firmware, or the reverse | Update both sides together |
 | A move ends with `timed out` | Garbled ACK over `SoftwareSerial`, or the car lost power | The plan stops. Place the car by hand, press **Reset Car to Start** and run again |
-| Car stops very close to the front wall (`C:2` or `C:3`) | Stop is checked only between pulses | Raise `FRONT_STOP_CM` or slow the last pulses |
+| Car stops very close to the front wall (`C:2` or `C:3`) | Slow pulses still too long for the floor | Lower `SLOW_CRAWL_PWM` or raise `SLOW_ZONE_CM`. Before the next spin the car backs up to 8 cm by itself. |
+| `Car did not confirm` lines in the log | Order line damaged while the car was transmitting | Harmless if a resend succeeds. If all 3 attempts fail, check the link and battery. |
+| `NOTE: square-up: expected walls not found` | The walls are not where the maze model says, or `SQUARE_STEP_MS` does not move the car | Check the maze layout in the GUI, then calibrate `SQUARE_STEP_MS` |
+| Every turn takes several seconds | The square-up search | Expected. Larger `SQUARE_STEP_MS` is faster but less precise |
 | `LOCALIZATION` mismatch pause with a correct position | A side reading hits a wall end or post at an opening | Check the readings, trim the heading and resume |
 | Typing in the port box moves the car | Old GUI version | Update to the current code |
 | Car does not move at low speed levels | Motors stall under minimum torque | Raise the manual speed level or the PWM constants |
@@ -388,11 +439,12 @@ Test from the bottom up, so each failure points to one cause.
 
 ## 14. Known limitations
 
-- **Turns and cell moves are open-loop.** There are no encoders or gyroscope, so a 90° turn is a duration and a cell is a number of pulses. Errors accumulate as the battery drains and the floor changes. A gyroscope (for example an MPU6050) or wheel encoders would be the natural upgrade. The PC compensates with sensor-based localization and manual trims.
+- **Heading is only measured against walls.** There are no encoders or gyroscope. After a turn the square-up search finds the heading only within about one search step, and only when an expected wall is within reach; lane keeping then removes the rest while driving. A straight with no front wall within 60 cm counts pulses, so its length still depends on the battery. A gyroscope (for example an MPU6050) or wheel encoders would be the natural upgrade.
+- **Square-up is slow.** It rotates in steps of about 7° and reads the sensors after each one, which adds about 2 to 5 s per turn.
+- **A very diagonal start is not detected.** If the car is tilted so much that both side echoes are lost, the `L + R` check cannot trigger and the straight starts with lane keeping only.
 - **Opening detection is unreliable.** A side sensor can read a wall end, a corner post or a wall beyond an opening at 15 to 25 cm. The localization threshold (28 cm) is a compromise.
 - **ACKs have no sequence number.** A late ACK from a timed-out action could in principle match a new action of the same kind. A timeout stops the run, which makes this unlikely.
-- **Stopping during a turn.** Turns block the firmware loop, so a stop command takes effect only after the turn finishes (at most about 0.6 s).
 - **`SoftwareSerial` is half-duplex.** While the Arduino transmits, it can miss incoming bytes. Held keys are resent every 50 to 80 ms, and the car has a 0.4 s watchdog to compensate.
 - **The CLI does not localize.** Use the GUI for plans that need sensor-based correction.
 - **Windows only** for `car_monitor.py` (`msvcrt`) and Bluetooth port auto-detection.
-- **Unused items.** `pynput` is listed in `requirements.txt` but not used. `PULSES_PER_CELL` in the firmware and `MazeGrid.toggle_wall` in the planner are unused.
+- **Unused items.** `pynput` is listed in `requirements.txt` but not used. `MazeGrid.toggle_wall` in the planner is unused.

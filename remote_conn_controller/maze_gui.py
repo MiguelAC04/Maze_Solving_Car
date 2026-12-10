@@ -7,18 +7,18 @@ from tkinter import ttk, filedialog, messagebox
 
 try:
     from .maze_planner import (
-        MazeGrid, solve_bfs, solve_dfs, solve_astar, path_to_actions, localize_and_verify,
+        MazeGrid, solve_bfs, solve_dfs, solve_astar, build_orders, orders_summary, localize_and_verify,
         NORTH, EAST, SOUTH, WEST, HEADING_NAMES, HEADING_SYMBOLS
     )
     from .car_client import CarBluetoothClient, find_outgoing_bluetooth_ports
 except ImportError:
     from maze_planner import (
-        MazeGrid, solve_bfs, solve_dfs, solve_astar, path_to_actions, localize_and_verify,
+        MazeGrid, solve_bfs, solve_dfs, solve_astar, build_orders, orders_summary, localize_and_verify,
         NORTH, EAST, SOUTH, WEST, HEADING_NAMES, HEADING_SYMBOLS
     )
     from car_client import CarBluetoothClient, find_outgoing_bluetooth_ports
 
-# Manual driving keys -> firmware bytes ('A'/'D' spin continuously; 'L'/'R' are 90-degree RPC turns)
+# Manual driving keys -> firmware bytes ('A'/'D' spin continuously; turns are sent as '@' order lines)
 MANUAL_KEYS = {'w': 'F', 's': 'B', 'a': 'A', 'd': 'D', 'q': 'G', 'e': 'I'}
 
 CELL_SIZE = 95
@@ -48,9 +48,8 @@ class MazeApp(tk.Tk):
         self.auto_correct_var = tk.BooleanVar(value=True)
 
         self.planned_path = []
-        self.planned_actions = []
-        self.planned_poses = []
-        self.current_action_idx = 0
+        self.planned_orders = []     # maze_planner.Order list (consecutive cell moves merged)
+        self.current_order_idx = 0
         self.is_running = False
         self.is_paused = False
         self.step_delay_var = tk.DoubleVar(value=0.8)
@@ -519,19 +518,18 @@ class MazeApp(tk.Tk):
 
         self.planned_path = path or []
         if path:
-            actions, poses = path_to_actions(path, self.car_heading)
-            self.planned_actions = actions
-            self.planned_poses = poses
-            self.current_action_idx = 0
+            self.planned_orders = build_orders(self.maze, path, self.car_heading)
+            self.current_order_idx = 0
+            summary = orders_summary(self.planned_orders)
             self.lbl_path_info.config(
-                text=f"{name}: {len(path)} cells, {len(actions)} actions -> {' '.join(actions)}",
+                text=f"{name}: {len(path)} cells, {len(self.planned_orders)} orders -> {summary}",
                 foreground="#047857"
             )
             self.log(f"[Planner] {name} path ({len(path)} cells): {path}")
-            self.log(f"[Planner] Action sequence ({len(actions)} steps): {actions}")
+            self.log(f"[Planner] Orders ({len(self.planned_orders)}): "
+                     + " ".join(order.to_line() for order in self.planned_orders))
         else:
-            self.planned_actions = []
-            self.planned_poses = []
+            self.planned_orders = []
             self.lbl_path_info.config(text=f"{name}: NO PATH FOUND (Blocked by walls)", foreground="#dc2626")
             self.log(f"[Planner] {name}: No path found from {self.car_pos} to {self.goal_pos}!")
 
@@ -580,9 +578,9 @@ class MazeApp(tk.Tk):
     def run_plan(self):
         if self.is_running or self._worker_alive():
             return
-        if not self.planned_actions or self.current_action_idx >= len(self.planned_actions):
+        if not self.planned_orders or self.current_order_idx >= len(self.planned_orders):
             self.calculate_path()
-            if not self.planned_actions:
+            if not self.planned_orders:
                 messagebox.showwarning("Nothing to execute",
                                        "No path from the car's current cell, or it is already at the goal.\n"
                                        "Use 'Reset Car to Start' to run the plan again.")
@@ -596,24 +594,24 @@ class MazeApp(tk.Tk):
 
     def _run_worker(self):
         self.log("[*] Starting autonomous route execution...")
-        while self.is_running and self.current_action_idx < len(self.planned_actions):
-            idx = self.current_action_idx
-            action = self.planned_actions[idx]
-            self.log(f"[EXEC] Step {idx + 1}/{len(self.planned_actions)}: Action '{action}'")
+        while self.is_running and self.current_order_idx < len(self.planned_orders):
+            idx = self.current_order_idx
+            order = self.planned_orders[idx]
+            self.log(f"[EXEC] Order {idx + 1}/{len(self.planned_orders)}: {order.to_line()}")
 
-            ok, dL, dC, dR = self._execute_action(action, sim_delay=0.5, post_turn_settle=True)
+            ok, dL, dC, dR = self._execute_order(order, sim_delay=0.5, post_turn_settle=True)
             if not ok:
                 if self.is_running:
-                    self.log("[!] Action failed or timed out. Stopping plan execution.")
+                    self.log("[!] Order failed or timed out. Stopping plan execution.")
                 else:
                     self.log("[🛑] Plan execution aborted by stop.")
                 break
 
-            self._apply_action_result(idx, action, dL, dC, dR)
+            self._apply_order_result(idx, order, dL, dC, dR)
             self.after(0, self.draw_grid)
 
             # Inter-step cooldown & pause window (allows human inspection & 5 degree micro-nudges)
-            if self.is_running and self.current_action_idx < len(self.planned_actions):
+            if self.is_running and self.current_order_idx < len(self.planned_orders):
                 cooldown = max(0.35, self._cfg['delay'])
                 elapsed = 0.0
                 while self.is_running and elapsed < cooldown:
@@ -630,35 +628,30 @@ class MazeApp(tk.Tk):
             self.log("[🎉] GOAL REACHED! Successfully completed maze navigation!")
             self.after(0, lambda: messagebox.showinfo("Mission Success", "The car has reached the goal!"))
 
-    def _execute_action(self, action, sim_delay, post_turn_settle):
-        """Runs one atomic action (real or simulated). Returns (ok, dL, dC, dR)."""
+    def _execute_order(self, order, sim_delay, post_turn_settle):
+        """Runs one order (real or simulated). Returns (ok, dL, dC, dR).
+        The simulation answers with the readings the order expects (100 where no wall)."""
         if self._cfg['sim']:
-            time.sleep(sim_delay)
-            return True, 12, 100, 12
-        ok, dL, dC, dR = self.client.send_action_and_wait(action, timeout_sec=15.0)
-        if ok and post_turn_settle and action in ('L', 'R', 'U'):
-            time.sleep(0.3)  # let vibrations dissipate before the next action
+            time.sleep(sim_delay * max(1, order.cells))
+            def reading(cm):
+                return 100 if cm is None else cm
+            return True, reading(order.expect_left), reading(order.expect_front), reading(order.expect_right)
+        ok, dL, dC, dR = self.client.send_order_and_wait(order)
+        if ok and post_turn_settle and order.action in ('L', 'R', 'U'):
+            time.sleep(0.3)  # let vibrations dissipate before the next order
         return ok, dL, dC, dR
 
-    def _cells_travelled(self, action_count):
-        """Number of cell moves ('N') among the first `action_count` actions of the current plan.
-        This is the index into planned_path of the cell the car should currently occupy."""
-        return sum(1 for a in self.planned_actions[:action_count] if a == 'N')
+    def _apply_order_result(self, idx, order, dL, dC, dR):
+        """Advances the believed pose after a completed order, then verifies it against the sensors.
+        The plan cursor always advances by exactly one order; localization never rewinds it."""
+        self.car_pos = (order.end_pose[0], order.end_pose[1])
+        self.car_heading = order.end_pose[2]
+        self.current_order_idx = idx + 1
 
-    def _apply_action_result(self, idx, action, dL, dC, dR):
-        """Advances the believed pose after a completed action, then verifies it against the sensors.
-        The plan cursor always advances by exactly one action; localization never rewinds it."""
-        next_idx = idx + 1
-        if next_idx < len(self.planned_poses):
-            pose = self.planned_poses[next_idx]
-            self.car_pos = (pose[0], pose[1])
-            self.car_heading = pose[2]
-        self.current_action_idx = next_idx
-
-        # Only a cell move can change the cell, so turns and nudges are never used to localize.
-        if action != 'N' or not self._cfg['auto_correct'] or self._cfg['sim']:
+        # Only a straight can change the cell, so turns and nudges are never used to localize.
+        if order.action != 'N' or not self._cfg['auto_correct'] or self._cfg['sim']:
             return
-        self._verify_position(self._cells_travelled(next_idx), dL, dC, dR)
+        self._verify_position(order.end_path_index, dL, dC, dR)
 
     def _fresh_reading(self, min_age=0.15, timeout=1.0):
         """Returns a (dL, dC, dR) telemetry sample taken at least `min_age` s from now, or None."""
@@ -713,31 +706,30 @@ class MazeApp(tk.Tk):
             if self.is_running:
                 self.is_paused = True
             return
-        actions, poses = path_to_actions(path, heading)
         self.planned_path = path
-        self.planned_poses = poses
-        self.planned_actions = actions
-        self.current_action_idx = 0
-        self.log(f"[Planner] Replanned from {pos}: {len(actions)} actions -> {' '.join(actions)}")
+        self.planned_orders = build_orders(self.maze, path, heading)
+        self.current_order_idx = 0
+        self.log(f"[Planner] Replanned from {pos}: {len(self.planned_orders)} orders -> "
+                 f"{orders_summary(self.planned_orders)}")
 
     def step_action(self):
         if self.is_running or self._worker_alive():
             return
-        if self.current_action_idx >= len(self.planned_actions):
+        if self.current_order_idx >= len(self.planned_orders):
             self.calculate_path()
-            if not self.planned_actions:
+            if not self.planned_orders:
                 return
 
         self._snapshot_cfg()
-        idx = self.current_action_idx
-        action = self.planned_actions[idx]
-        self.log(f"[STEP] Single action: '{action}'")
+        idx = self.current_order_idx
+        order = self.planned_orders[idx]
+        self.log(f"[STEP] Single order: {order.to_line()}")
 
         def _step_worker():
-            ok, dL, dC, dR = self._execute_action(action, sim_delay=0.2, post_turn_settle=False)
+            ok, dL, dC, dR = self._execute_order(order, sim_delay=0.2, post_turn_settle=False)
             if not ok:
                 return
-            self._apply_action_result(idx, action, dL, dC, dR)
+            self._apply_order_result(idx, order, dL, dC, dR)
             self.after(0, self.draw_grid)
 
         self._worker = threading.Thread(target=_step_worker, daemon=True)

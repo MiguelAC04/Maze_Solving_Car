@@ -33,7 +33,7 @@
    * Provides an interactive graphical maze editor and mission controller (Tkinter) with a manual driving tab.
 2. **Reflex / Actuator Tier (Arduino Nano Firmware):**
    * Low-level motor control primitives (kick-start, crawl pulse, active electrical braking, corridor centering).
-   * Executes discrete atomic RPC actions (`N` = 1 cell forward, `L` = 90° spin left, `R` = 90° spin right, `U` = 180° spin, `S` = stop) and heading trims (`<`, `>`).
+   * Executes **orders with expected readings** in closed loop: straights of one or more cells (`@N3,L16,C8,R16`: lane keeping on the side walls, stop on the front distance) and turns (`@R,L16,C48,R-`: timed spin, then square-up until the readings match). Also heading trims (`<`, `>`) and stop (`S`).
    * Keeps full manual keyboard driving (`W, A, S, D, Q, E, Space, 1-9` on the PC, mapped to firmware bytes `F, B, A, D, G, I, S, 1-9`).
    * Streams telemetry (`L:.. C:.. R:.. M:..`) and sends completion acknowledgments (`ACK:DONE <action> L C R`) with filtered sensor readings.
 
@@ -126,9 +126,13 @@ Maze_Solving_Car/
 * `KICK_PWM = 240`, `KICK_MS = 25`: High PWM burst to overcome static friction without tire burnout on smooth floor.
 * `CRAWL_PWM = 100`: Sustained forward crawl PWM in fast pulses (speed level 1).
 * `TURN_PWM = 210`: High-torque PWM for in-place rotations against wheel scrub friction.
-* `STEER_BIAS = 25`: Differential PWM nudge applied during the roll phase for corridor centering.
-* `CELL_FAST_PULSES = 5`, `CELL_SLOW_PULSES = 3`: One cell move is 5 fast pulses plus 3 precision pulses (8 in total).
-* `SLOW_KICK_PWM = 180`, `SLOW_CRAWL_PWM = 70`: Kick and crawl PWM of the slow approach pulses.
+* `SLOW_KICK_PWM = 180`, `SLOW_CRAWL_PWM = 70`: Kick and crawl PWM of slow pulses (last `SLOW_ZONE_CM = 12` cm of a straight, and backing up).
+* `FAST_PULSE_CM = 6`, `SLOW_PULSE_CM = 3`: Distance per pulse, used to measure a straight when no front wall is within `FRONT_RELIABLE_CM = 60`. 5 fast + 3 slow pulses = 1 cell, as in the previous firmware. Calibrate.
+* `ARRIVED_CM = 1`, `FRONT_SAFETY_CM = 6`, `SPIN_ROOM_FRONT_CM = 8`, `BACKUP_MAX_PULSES = 4`, `MAX_PULSES_PER_CELL = 16`, `MAX_ORDER_CELLS = 8`.
+* `STEER_PWM_PER_CM = 6`, `STEER_PWM_PER_CM_CHANGE = 8`, `STEER_MAX_PWM = 40`: Lane-keeping gains.
+* `FRONT_MATCH_CM = 12`, `SIDE_MATCH_CM = 8`, `SIDE_SUM_TOLERANCE_CM = 4`: How close readings must be to the expected ones. Generous on purpose, because the PC's expected distances come from approximate measurements (side sensors about 8 cm apart).
+* `SQUARE_STEP_MS = 40`, `SQUARE_MAX_STEPS = 8`: Square-up search step (aim for 6 to 8°) and range.
+* `ORDER_LINE_TIMEOUT_MS = 80`: Max gap between the bytes of one order line.
 * `PULSE_ROLL_MS = 80`: Duration of sustained crawl per pulse.
 * `BRAKE_MS = 50`: Active electrical brake duration.
 * `SETTLE_MS = 40`: Rest duration before the ultrasonic ping, to eliminate acoustic noise and vibration.
@@ -136,42 +140,44 @@ Maze_Solving_Car/
 * `NUDGE_MS = 30`: In-place ~5° trim pulse duration (may need raising to move the car at all on a smooth floor).
 * `SENSE_MS = 80`, `TELEM_MS = 200`: Idle sensing and telemetry intervals. `MANUAL_TIMEOUT_MS = 400`: manual watchdog.
 * `PING_GAP_MS = 8`: Gap between the three pings of a filtered reading.
-* `FRONT_STOP_CM = 8`, `OPEN_CM = 30`, `SIDE_MIN_CM = 5`, `BALANCE_CM = 3`: Front stop and corridor centering thresholds.
-* `PULSES_PER_CELL = 5`: Unused (superseded by the fast/slow pulse constants).
+### Fault-Tolerant Order Execution
+Orders run to completion inside `handleCommands()` (blocking), but every wait goes through `waitOrStop()`, which brakes and aborts as soon as `S` or a space arrives. Every other byte received during an order is dropped.
 
-### Discrete Step Mechanics (`updatePulse`)
-Every forward move is composed of non-blocking micro-phases:
-1. `PHASE_KICK` ($0 \dots 25\text{ ms}$): Drive at kick PWM.
-2. `PHASE_ROLL` ($25 \dots 105\text{ ms}$): Drive at crawl PWM + steering bias.
-3. `PHASE_BRAKE` ($105 \dots 155\text{ ms}$): Motors clamped with active electrical brake.
-4. `PHASE_SETTLE` ($155 \dots 195\text{ ms}$): Stationary filtered ultrasonic read, then telemetry.
+* **Primitives:** `drivePulse(direction, power, steerLeftPwm)` = kick 25 ms, crawl 80 ms, brake 50 ms + settle 40 ms, median-of-3 read, telemetry. `spinFor(direction, ms)` = spin, brake + settle, read.
+* **`readingsMatch(view)`:** true when the front reads within ±`FRONT_MATCH_CM` of the expected value, every expected side wall reads at most expected + `SIDE_MATCH_CM`, and with both side walls `L + R` is within ±`SIDE_SUM_TOLERANCE_CM` of the expected corridor width. `L + R` depends only on tilt, not on the lateral position.
+* **`squareUp(view)`:** rotates right in `SQUARE_STEP_MS` steps until it has crossed the range of headings where `readingsMatch` holds, then left across that range, then back to its middle. A flat wall echoes at almost the same distance until it is tilted 30 to 45°, so the middle of the matching range is the square heading. At most `SQUARE_MAX_STEPS` steps each way; if nothing matches it returns to the start heading and sends `NOTE:`.
+* **Straight (`runStraight`):** `alignBeforeStraight` (square up between the side walls if `L + R` is too large; otherwise on the front wall if it should be within 60 cm and is not seen; then validate the front reading against `C + 40 × cells`), then pulses. `laneSteeringPwm` computes the lateral error from the walls in view (both: half the difference of the distance errors; one: that wall's error) and steers 6 PWM/cm + 8 PWM per cm of change since the last pulse (the change term is reset when the set of walls in view changes). The side sensors are about 11 cm ahead of the axle, so the error includes the heading. `remainingCm` uses `dC − C` once the front reads 60 cm or less, otherwise the pulse estimate, and never lets the car get closer than 6 cm to anything ahead.
+* **Turn (`runTurn`):** `makeRoomToSpin` backs up while the front reads less than 8 cm, timed spin, then `squareUp` on the expected walls within reach. Without any, it sends `NOTE:` and the next straight corrects the heading.
 
-After each pulse the front distance is checked. The cell move ends when $d_C \le 8\text{ cm}$ or all 8 pulses are done. The stop is only evaluated at pulse ends, so the car can finish closer to the wall than the target.
+Simulation (a C++ model of the car, the sensor cone and the maze running this firmware unmodified, not part of the repo): on the user's spiral maze with a 4 cm / 12° start error, ±15 % pulse distance and ±12 % turn angle, the car finished every run with no wall contact and pose errors of at most 4 cm, versus 3 to 8 wall contacts per run for the previous open-loop firmware. These figures depend on the model, not on the real car.
 
 ### Sensor Reading
 * `readSensors()`: one ping per sensor (idle sensing and telemetry).
-* `readSensorsFiltered()`: median of three pings per sensor (ACKs and end-of-pulse stop decision). Adds up to about 100 ms per call, while the car is stationary.
+* `readSensorsFiltered()`: median of three pings per sensor (every decision taken during an order, and the ACK readings). Adds up to about 100 ms per call, while the car is stationary.
 
 ### Timing Safety
 All elapsed-time checks go through `since(now, t)`, which returns 0 instead of wrapping around when a timestamp was taken after `now`. In `loop()`, `now` is captured after `handleCommands()`.
 
-### Action Protocol
+### Order Lines (PC to car)
+`@<action>[cells],L<cm|->,C<cm|->,R<cm|->` + newline, case-insensitive, at most 23 characters. Comma separators: a space is the stop byte, and no field contains `S`.
+* **Straight** `@N3,L16,C8,R16`: `L`/`R` = distance to hold to that side wall (`-` if that side has no wall anywhere along the run), `C` = front reading at which to stop (`-` if beyond 100 cm).
+* **Turn** `@L`, `@R`, `@U` + fields: the readings expected after the turn (`-` = no wall / out of range).
+* **Replies:** `ACK:START <a>` (line accepted), then `ACK:DONE <a> L:<cm> C:<cm> R:<cm>`, or `ACK:STOP` (stop byte during the order), or `ACK:ERR bad order line` (damaged line, car did not move). `NOTE: <text>` lines report checks that failed (for example a square-up that found no matching walls).
+* Bare `N`, `L`, `R`, `U` bytes are ignored, so a line whose `@` was lost cannot start a move.
+
+### Single-Byte Commands
 | Command Byte | Action | Description | Response |
 |---|---|---|---|
-| `'N'` | Advance 1 Cell | 8 pulses with wall centering. Stops early if $d_C \le 8\text{ cm}$. Sets RPC mode. | `ACK:DONE N L:<cm> C:<cm> R:<cm>` |
-| `'L'` | Turn 90° Left | Spin left for `TURN_90_MS`, brake, settle. Blocking. | `ACK:DONE L ...` |
-| `'R'` | Turn 90° Right | Spin right for `TURN_90_MS`, brake, settle. Blocking. | `ACK:DONE R ...` |
-| `'U'` | Turn 180° | Spin right for $2 \times$ `TURN_90_MS`, brake, settle. Blocking. | `ACK:DONE U ...` |
-| `'S'` / `' '` | Emergency Halt | Clamps brakes immediately, cancels any active pulse sequence. | `ACK:STOP` |
+| `'S'` / `' '` | Emergency Halt | Brakes immediately, also in the middle of an order. | `ACK:STOP` |
 | `'M'` | Manual Mode | Sets mode to `MANUAL`, stops motors. | `MODE: MANUAL` |
 | `'P'` | RPC Mode | Sets mode to `RPC_AUTO`. | `MODE: RPC_AUTO` |
-| `'T'` | Calibration Turn | One timed 90° right spin, with settle. | `ACK:DONE T ...` |
+| `'T'` | Calibration Turn | One timed 90° right spin (no square-up), with settle. | `ACK:DONE T ...` |
 | `'<'` / `'['` | Trim Left | ~5° spin left for `NUDGE_MS`. | `ACK:DONE < ...` |
 | `'>'` / `']'` | Trim Right | ~5° spin right for `NUDGE_MS`. | `ACK:DONE > ...` |
 | `'F'`, `'B'`, `'A'`, `'D'`, `'G'`, `'I'`, `'H'`, `'J'` | Manual Drive | Switches to `MANUAL` and drives. `A`/`D` spin left/right, `G`/`I` curve left/right, `H`/`J` reverse curves. | none |
 | `'1'` to `'9'` | Speed Level | Sets manual speed from 100 to 255. | `SPEED: <val>` |
 
-**Protocol note:** `L` and `R` are reserved for the 90° RPC turns. Manual spins use `A` and `D`. Firmware and PC code must be updated together.
+**Protocol note:** turns and straights only travel as `@` order lines. Manual spins use `A` and `D`. Firmware and PC code must be updated together.
 
 ---
 
@@ -192,7 +198,8 @@ All elapsed-time checks go through `since(now, t)`, which returns 0 instead of w
 
 ### Plan Execution (`maze_gui.py`)
 * The plan cursor (`current_action_idx`) **always advances by exactly one action**. Localization never rewinds it.
-* The cell the car should occupy is `planned_path[count of 'N' in actions[:next_idx]]`.
+* The plan is `planned_orders` (from `build_orders`), with cursor `current_order_idx`. Each `Order` carries its `end_pose` and `end_path_index` (the cell the car should occupy afterwards is `planned_path[end_path_index]`).
+* In **Simulate** mode an order answers with its own expected readings (100 where no wall).
 * Run settings (simulate, auto-correct, step delay) are copied by `_snapshot_cfg()` when a run starts. Worker threads do not read Tk variables.
 * Only one worker thread (a run or a single step) may be alive. Maze editing, preset loading, replanning and switching to the Manual tab are refused while it is.
 * `calculate_path` plans from the **believed car pose** (`car_pos`, `car_heading`). **Reset Car to Start** restores the start cell and the selected heading.
@@ -201,7 +208,7 @@ All elapsed-time checks go through `since(now, t)`, which returns 0 instead of w
 ### Sensor-Based Localization (`localize_and_verify`, used by `_verify_position`)
 * **Expected percept:** `maze.get_expected_percept(x, y, heading)` gives `(wall_L, wall_C, wall_R)`.
 * **Actual percept:** `(dL < 28, dC < 28, dR < 28)`.
-* Runs **only after an `N` action**.
+* Runs **only after a straight order**, at its end cell.
 * **Match:** nothing to do.
 * **Mismatch matching the previous or next route cell, with a mixed signature (1 or 2 walls):** the GUI takes a second telemetry reading at least 0.15 s later (stationary car). If it agrees, the believed position is corrected and `_replan_from()` builds a new plan from that cell and heading.
 * **Mismatch matching nothing:** a second reading is also taken. If it confirms the mismatch, the run pauses (`is_paused`) so the user can trim and resume. The car is not moved by the software.
@@ -210,9 +217,13 @@ All elapsed-time checks go through `since(now, t)`, which returns 0 instead of w
 
 ### Bluetooth Client (`car_client.py`)
 * One action in flight at a time (`_cmd_lock`). Nudges use `block=False` and are rejected if another action is pending.
-* An `ACK:DONE` releases the waiter only if its action name matches the command sent (`[`/`]` count as `<`/`>`). Other, late or malformed ACKs are logged and ignored.
-* `ACK:STOP` and `emergency_stop()` release the waiter immediately (the call returns failure).
-* Action timeout is 15 s for plan steps and 4 to 5 s for trims.
+* `send_order_and_wait(order)` sends `order.to_line()`. Without `ACK:START` (or a matching `ACK:DONE`) within 0.8 s, or on `ACK:ERR`, it resends the line, up to 3 times. `send_action_and_wait(char)` is kept for the single-byte trims and `T`.
+* An `ACK:DONE` releases the waiter only if its action name matches the order sent (`[`/`]` count as `<`/`>`). Other, late or malformed ACKs are logged and ignored.
+* `ACK:STOP` and `emergency_stop()` release the waiter immediately (the call returns failure). `emergency_stop()` writes `S` twice, 60 ms apart.
+* Order timeout is 20 s + 6 s per cell; trims 4 to 5 s.
+
+### Geometry Constants (`maze_planner.py`)
+`CELL_CM = 40`, `SIDE_SENSOR_SPAN_CM = 8` (measured, approximate), `SIDE_WALL_HOLD_CM = 16`, `FRONT_WALL_STOP_CM = 8`, `SENSOR_MAX_CM = 100`. `expected_front_cm` = 8 + 40 × open cells ahead (None from 100 cm). For a straight, a side gets `SIDE_WALL_HOLD_CM` if it has a wall in any cell of the run.
 
 ---
 
@@ -254,14 +265,15 @@ python remote_conn_controller/car_monitor.py [--port COM13] [--debug]
   * `b54328f`: firmware timing underflow fix, manual spin on `A`/`D`, `T` settle delay, median-of-3 sensor reads.
   * `d413930`: scoped key handling, editing locks, Reset Car to Start, planning from the believed pose, thread-safe settings snapshot.
 * **Verified so far:** planner and GUI logic by simulation; client ACK handling against a fake serial port; firmware syntax against stub Arduino headers. On the car, phases 1 and 2 were tested and worked. Phases 3 and 4 (new firmware and key handling) still need on-car testing.
+* **Fault-tolerant orders (uncommitted at the time of writing):** order lines with expected readings, closed-loop straights and turns, merged straights, receipt confirmation. Verified with g++ (`-Wall -Wextra`, no warnings), a simulator that runs the firmware against a car/sensor/maze model, protocol edge cases (damaged lines, lost `@`, stop during an order), a fake-serial client test and a GUI simulate run. **Not yet tested on the car.**
 
 ### Open Issues / Possible Next Work
-* **Front-stop overshoot:** the stop is evaluated only at pulse ends, so the car can stop at $d_C \approx 2 - 3\text{ cm}$. Needs tuning on the car (`FRONT_STOP_CM`, slow-pulse count or PWM).
+* **On-car calibration of the new constants:** `FAST_PULSE_CM` / `SLOW_PULSE_CM`, `SQUARE_STEP_MS`, the lane-keeping gains and the match windows were tuned only in simulation.
 * **ACK sequence numbers:** ACKs carry no sequence number. A late ACK from a timed-out action could match a new action of the same type.
 * **Opening detection:** side sensors can read a wall end or post at an opening. The 28 cm localization threshold is a compromise and could be tuned from measured readings.
-* **Blocking turns:** a stop command during a spin takes effect after the spin (up to about 0.6 s).
+* **Square-up time:** about 2 to 5 s per turn. A larger `SQUARE_STEP_MS` is faster but less precise.
 * **`NUDGE_MS = 30`:** may not move the car on a smooth floor. Calibrate.
-* **Housekeeping:** `pynput` (`requirements.txt`), `PULSES_PER_CELL` (firmware) and `MazeGrid.toggle_wall` are unused. The CLI fails if its default preset is missing, while the GUI ignores a missing preset silently.
+* **Housekeeping:** `pynput` (`requirements.txt`) and `MazeGrid.toggle_wall` are unused. `path_to_actions` is now only used by `build_orders`. The CLI fails if its default preset is missing, while the GUI ignores a missing preset silently.
 
 ---
 
@@ -270,5 +282,5 @@ python remote_conn_controller/car_monitor.py [--port COM13] [--debug]
 2. **Respect the Rear-Axle Kinematics:** Never command in-place turns without ensuring the car has reached the intersection center ($d_C \approx 8\text{ cm}$), or the front corners will strike the walls.
 3. **Smooth Surface Dynamics:** Never eliminate active electrical braking; coasting on smooth floors will destroy step precision.
 4. **Preserve Dual Modes:** Always maintain both manual driving and autonomous RPC capabilities.
-5. **Keep the two sides in sync:** any change to command bytes or the ACK format must be made in the firmware, `car_client.py`, `maze_gui.py` and `car_monitor.py` together, and documented in `README.md` and this file.
+5. **Keep the two sides in sync:** any change to command bytes, the order line format or the ACK format must be made in the firmware, `maze_planner.py` (`Order.to_line`), `car_client.py`, `maze_gui.py`, `run_maze.py` and `car_monitor.py` together, and documented in `README.md` and this file.
 6. **Never rewind the plan cursor from localization.** Correct the believed pose and replan.

@@ -1,6 +1,18 @@
 import collections
 import heapq
 import json
+from dataclasses import dataclass
+from typing import Optional
+
+# ---------------- CAR AND MAZE GEOMETRY (centimetres) ----------------
+# These numbers turn maze facts ("there is a wall on the left") into the distances the
+# ultrasonic sensors should read. The firmware compares its readings with them using
+# tolerances of a few cm, which absorbs measurement errors in these constants.
+CELL_CM = 40                # corridor width and cell length
+SIDE_SENSOR_SPAN_CM = 8     # distance between the faces of the left and right sensors (measured, approximate)
+SIDE_WALL_HOLD_CM = (CELL_CM - SIDE_SENSOR_SPAN_CM) // 2   # side reading when centred: 16 cm
+FRONT_WALL_STOP_CM = 8      # front reading at the stop pose in front of a wall (rear axle at the cell centre)
+SENSOR_MAX_CM = 100         # the firmware clips readings here; farther walls cannot be expected
 
 # Headings: 0 = NORTH (+y), 1 = EAST (+x), 2 = SOUTH (-y), 3 = WEST (-x)
 NORTH, EAST, SOUTH, WEST = 0, 1, 2, 3
@@ -264,6 +276,101 @@ def path_to_actions(path, start_heading=NORTH):
         poses.append((cur_x, cur_y, cur_heading))
 
     return actions, poses
+
+
+# ---------------- ORDERS SENT TO THE CAR ----------------
+@dataclass
+class Order:
+    """One order for the car, with the sensor readings it should see when the order is done.
+
+    Straight order ('N'): drive `cells` cells forward, keeping `expect_left` / `expect_right`
+    cm from the side walls, and stop when the front sensor reads `expect_front`.
+    Turn order ('L', 'R', 'U'): spin, then rotate in place until the readings match the
+    expected ones.
+    A None distance means "no wall expected there" (or the wall is beyond sensor range).
+    """
+    action: str                    # 'N' straight, 'L' / 'R' 90-degree turn, 'U' 180-degree turn
+    cells: int                     # cells to advance (straight orders only, 0 for turns)
+    expect_left: Optional[int]
+    expect_front: Optional[int]
+    expect_right: Optional[int]
+    end_pose: tuple                # (x, y, heading) of the car after the order
+    end_path_index: int            # index into the planned path of the cell occupied afterwards
+
+    @property
+    def name(self):
+        """Short label: 'N3' for a 3-cell straight, 'L' / 'R' / 'U' for turns."""
+        return f"N{self.cells}" if self.action == 'N' else self.action
+
+    def to_line(self):
+        """Serial form, e.g. '@N3,L16,C8,R16' or '@R,L16,C48,R-'.
+        Fields are separated by commas because a space is the car's stop byte."""
+        def field(key, cm):
+            return f"{key}{'-' if cm is None else cm}"
+        return "@" + ",".join([self.name, field('L', self.expect_left),
+                               field('C', self.expect_front), field('R', self.expect_right)])
+
+
+def expected_front_cm(maze: MazeGrid, x, y, heading):
+    """Front reading at the stop pose of cell (x, y): distance to the first wall ahead.
+    Returns None when that wall is beyond sensor range."""
+    open_cells = 0
+    while not maze.has_wall(x, y, heading):
+        dx, dy = DELTAS[heading]
+        x, y = x + dx, y + dy
+        open_cells += 1
+    distance = FRONT_WALL_STOP_CM + open_cells * CELL_CM
+    return distance if distance < SENSOR_MAX_CM else None
+
+
+def expected_readings(maze: MazeGrid, x, y, heading):
+    """(left, front, right) readings expected at the stop pose of cell (x, y). None = no wall."""
+    has_left, _, has_right = maze.get_expected_percept(x, y, heading)
+    return (SIDE_WALL_HOLD_CM if has_left else None,
+            expected_front_cm(maze, x, y, heading),
+            SIDE_WALL_HOLD_CM if has_right else None)
+
+
+def build_orders(maze: MazeGrid, path, start_heading=NORTH):
+    """Converts a path into car orders. Consecutive cell moves become one straight order, so
+    the car corrects its course along the whole corridor instead of stopping at every cell."""
+    actions, poses = path_to_actions(path, start_heading)
+    orders = []
+    cells_done = 0
+    i = 0
+    while i < len(actions):
+        if actions[i] != 'N':
+            x, y, heading = poses[i + 1]
+            left, front, right = expected_readings(maze, x, y, heading)
+            orders.append(Order(actions[i], 0, left, front, right, poses[i + 1], cells_done))
+            i += 1
+            continue
+
+        run_start = i
+        while i < len(actions) and actions[i] == 'N':
+            i += 1
+        cells = i - run_start
+        cells_done += cells
+        heading = poses[run_start][2]
+        run_cells = poses[run_start:i + 1]   # start cell, cells passed, end cell
+        # A side gets a distance to hold if it has a wall anywhere along the run. The car only
+        # uses that side while it actually sees the wall, so gaps in the wall are harmless.
+        left_wall_somewhere = any(maze.get_expected_percept(px, py, heading)[0] for px, py, _ in run_cells)
+        right_wall_somewhere = any(maze.get_expected_percept(px, py, heading)[2] for px, py, _ in run_cells)
+        end_x, end_y, _ = poses[i]
+        orders.append(Order(
+            'N', cells,
+            SIDE_WALL_HOLD_CM if left_wall_somewhere else None,
+            expected_front_cm(maze, end_x, end_y, heading),
+            SIDE_WALL_HOLD_CM if right_wall_somewhere else None,
+            poses[i], cells_done,
+        ))
+    return orders
+
+
+def orders_summary(orders):
+    """Readable order list, e.g. 'N2 R N3 L N1'."""
+    return " ".join(order.name for order in orders)
 
 
 def localize_and_verify(maze: MazeGrid, planned_path, current_idx, dL, dC, dR, heading, wall_threshold=28):
